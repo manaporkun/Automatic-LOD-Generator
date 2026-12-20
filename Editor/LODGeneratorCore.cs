@@ -201,9 +201,7 @@ namespace Plugins.AutoLODGenerator.Editor
 
                 lodGroup.SetLODs(lods);
                 lodGroup.RecalculateBounds();
-
-                // Register undo
-                Undo.RegisterCreatedObjectUndo(lodGroupObject, $"Generate LOD Group for {sourceObject.name}");
+                FinalizeLODGroup(sourceObject, lodGroupObject, lodGroup, settings);
 
                 result.GeneratedLODGroup = lodGroupObject;
                 result.Success = true;
@@ -336,8 +334,7 @@ namespace Plugins.AutoLODGenerator.Editor
 
                 lodGroup.SetLODs(lods);
                 lodGroup.RecalculateBounds();
-
-                Undo.RegisterCreatedObjectUndo(lodGroupObject, $"Generate LOD Group for {sourceObject.name}");
+                FinalizeLODGroup(sourceObject, lodGroupObject, lodGroup, settings);
 
                 result.GeneratedMeshes = generatedMeshes.ToArray();
                 result.SavedMeshPaths = savedMeshPaths?.ToArray();
@@ -351,6 +348,31 @@ namespace Plugins.AutoLODGenerator.Editor
             }
 
             return result;
+        }
+
+        private static void FinalizeLODGroup(
+            GameObject sourceObject,
+            GameObject lodGroupObject,
+            LODGroup lodGroup,
+            LODGeneratorSettings settings)
+        {
+            lodGroup.fadeMode = settings.fadeMode;
+            lodGroup.animateCrossFading = settings.fadeMode != LODFadeMode.None && settings.animateCrossFading;
+
+            var undoActionName = $"Generate LOD Group for {sourceObject.name}";
+            Undo.IncrementCurrentGroup();
+            var undoGroup = Undo.GetCurrentGroup();
+            Undo.SetCurrentGroupName(undoActionName);
+
+            Undo.RegisterCreatedObjectUndo(lodGroupObject, undoActionName);
+
+            if (settings.deactivateSourceObject && sourceObject.activeSelf)
+            {
+                Undo.RecordObject(sourceObject, undoActionName);
+                sourceObject.SetActive(false);
+            }
+
+            Undo.CollapseUndoOperations(undoGroup);
         }
 
         private static Renderer CreateStaticLODObject(
@@ -713,6 +735,133 @@ namespace Plugins.AutoLODGenerator.Editor
             return meshSimplifier.ToMesh();
         }
 
+        /// <summary>
+        /// Represents a cached mesh entry used for on-demand Scene View previews.
+        /// </summary>
+        public sealed class PreviewMeshEntry
+        {
+            public Transform Transform { get; set; }
+            public Mesh Mesh { get; set; }
+            public Material[] Materials { get; set; }
+            public int Layer { get; set; }
+            public bool OwnsMesh { get; set; }
+        }
+
+        /// <summary>
+        /// Builds preview mesh entries on demand for static, skinned, or composite targets.
+        /// Call <see cref="DestroyPreviewMeshes"/> when the preview is disabled, refreshed, or closed.
+        /// </summary>
+        /// <param name="targetObject">The target GameObject to preview.</param>
+        /// <param name="quality">Quality factor (0.0 to 1.0).</param>
+        /// <param name="settings">Optional simplification settings.</param>
+        /// <returns>List of preview mesh entries with world transforms and materials.</returns>
+        public static List<PreviewMeshEntry> BuildPreviewMeshes(
+            GameObject targetObject,
+            float quality,
+            LODGeneratorSettings settings = null)
+        {
+            var entries = new List<PreviewMeshEntry>();
+            if (targetObject == null)
+                return entries;
+
+            var rendererType = GetMeshRendererType(targetObject);
+            if (rendererType == MeshRendererType.None)
+                return entries;
+
+            quality = Mathf.Clamp01(quality);
+            settings?.Validate();
+            var simplificationOptions = settings?.CreateSimplificationOptions();
+            var useOriginalMesh = Mathf.Approximately(quality, 1f);
+
+            try
+            {
+                if (rendererType == MeshRendererType.Composite)
+                {
+                    var sourceRenderers = GetCompositeRendererData(targetObject);
+                    foreach (var sourceRenderer in sourceRenderers)
+                    {
+                        var previewMesh = useOriginalMesh
+                            ? sourceRenderer.Mesh
+                            : SimplifyMesh(sourceRenderer.Mesh, quality, simplificationOptions);
+
+                        entries.Add(new PreviewMeshEntry
+                        {
+                            Transform = sourceRenderer.Renderer.transform,
+                            Mesh = previewMesh,
+                            Materials = sourceRenderer.Materials,
+                            Layer = sourceRenderer.Renderer.gameObject.layer,
+                            OwnsMesh = !useOriginalMesh
+                        });
+                    }
+                }
+                else if (TryGetMeshData(targetObject, rendererType, out var sourceMesh, out var sourceMaterials))
+                {
+                    var previewMesh = useOriginalMesh
+                        ? sourceMesh
+                        : SimplifyMesh(sourceMesh, quality, simplificationOptions);
+
+                    entries.Add(new PreviewMeshEntry
+                    {
+                        Transform = targetObject.transform,
+                        Mesh = previewMesh,
+                        Materials = sourceMaterials,
+                        Layer = targetObject.layer,
+                        OwnsMesh = !useOriginalMesh
+                    });
+                }
+            }
+            catch
+            {
+                DestroyPreviewMeshes(entries);
+                throw;
+            }
+
+            return entries;
+        }
+
+        /// <summary>
+        /// Destroys all temporary preview meshes owned by the given entries and clears the list.
+        /// </summary>
+        public static void DestroyPreviewMeshes(List<PreviewMeshEntry> entries)
+        {
+            if (entries == null)
+                return;
+
+            for (var i = 0; i < entries.Count; i++)
+            {
+                var entry = entries[i];
+                if (entry != null && entry.OwnsMesh && entry.Mesh != null)
+                {
+                    Object.DestroyImmediate(entry.Mesh);
+                    entry.Mesh = null;
+                }
+            }
+
+            entries.Clear();
+        }
+
+        /// <summary>
+        /// Calculates the total vertex and triangle counts across a list of preview mesh entries.
+        /// </summary>
+        public static (int vertices, int triangles) GetPreviewMeshStatistics(List<PreviewMeshEntry> entries)
+        {
+            if (entries == null || entries.Count == 0)
+                return (0, 0);
+
+            var vertices = 0;
+            var triangles = 0;
+            for (var i = 0; i < entries.Count; i++)
+            {
+                var mesh = entries[i]?.Mesh;
+                if (mesh == null) continue;
+
+                vertices += mesh.vertexCount;
+                triangles += GetTriangleCount(mesh);
+            }
+
+            return (vertices, triangles);
+        }
+
         #endregion
 
         #region Batch Processing
@@ -725,24 +874,34 @@ namespace Plugins.AutoLODGenerator.Editor
         /// <param name="progressCallback">Optional callback for progress updates (0.0 to 1.0).</param>
         /// <param name="saveMeshesToAssets">Whether to save generated meshes as asset files.</param>
         /// <param name="meshSavePath">Custom path for saving meshes (optional).</param>
+        /// <param name="shouldCancel">Optional predicate checked before each object to abort early.</param>
         /// <returns>Batch processing result with statistics.</returns>
         public static BatchProcessingResult ProcessBatch(
             GameObject[] sourceObjects,
             LODGeneratorSettings settings,
             Action<float, string> progressCallback = null,
             bool saveMeshesToAssets = false,
-            string meshSavePath = null)
+            string meshSavePath = null,
+            Func<bool> shouldCancel = null)
         {
             var stopwatch = Stopwatch.StartNew();
             var results = new List<LODGenerationResult>();
             var successCount = 0;
             var failureCount = 0;
+            var wasCancelled = false;
 
             for (var i = 0; i < sourceObjects.Length; i++)
             {
+                if (shouldCancel != null && shouldCancel())
+                {
+                    wasCancelled = true;
+                    break;
+                }
+
                 var obj = sourceObjects[i];
                 var progress = (float)i / sourceObjects.Length;
-                progressCallback?.Invoke(progress, $"Processing {obj.name}... ({i + 1}/{sourceObjects.Length})");
+                var objName = obj != null ? obj.name : "null";
+                progressCallback?.Invoke(progress, $"Processing {objName}... ({i + 1}/{sourceObjects.Length})");
 
                 var result = GenerateLODGroup(obj, settings, saveMeshesToAssets, meshSavePath);
                 results.Add(result);
@@ -754,7 +913,15 @@ namespace Plugins.AutoLODGenerator.Editor
             }
 
             stopwatch.Stop();
-            progressCallback?.Invoke(1f, "Complete!");
+            if (wasCancelled)
+            {
+                var progress = sourceObjects.Length > 0 ? (float)results.Count / sourceObjects.Length : 0f;
+                progressCallback?.Invoke(progress, "Cancelled");
+            }
+            else
+            {
+                progressCallback?.Invoke(1f, "Complete!");
+            }
 
             return new BatchProcessingResult
             {
@@ -762,7 +929,8 @@ namespace Plugins.AutoLODGenerator.Editor
                 SuccessCount = successCount,
                 FailureCount = failureCount,
                 Results = results.ToArray(),
-                ProcessingTimeSeconds = (float)stopwatch.Elapsed.TotalSeconds
+                ProcessingTimeSeconds = (float)stopwatch.Elapsed.TotalSeconds,
+                WasCancelled = wasCancelled
             };
         }
 
