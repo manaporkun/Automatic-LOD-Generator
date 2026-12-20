@@ -40,10 +40,12 @@ namespace Plugins.AutoLODGenerator.Editor
         private GameObject _singleObject;
 
         // Batch processing
+        private LODJobRunner _jobRunner;
         private bool _isProcessing;
         private float _processingProgress;
         private string _processingStatus = "";
         private BatchProcessingResult _lastBatchResult;
+        private bool _isDisabling;
 
         // Mesh saving options
         private bool _saveMeshesToAssets = true;
@@ -90,11 +92,14 @@ namespace Plugins.AutoLODGenerator.Editor
 
         private void OnEnable()
         {
+            _isDisabling = false;
             _settings = new LODGeneratorSettings();
+            _jobRunner = new LODJobRunner();
             _iconTexture = LoadIconTexture();
 
-            // Subscribe to selection changes
+            // Subscribe to selection and domain reload events
             Selection.selectionChanged += OnSelectionChanged;
+            AssemblyReloadEvents.beforeAssemblyReload += OnBeforeAssemblyReload;
             OnSelectionChanged();
 
             // Refresh custom presets list
@@ -103,7 +108,39 @@ namespace Plugins.AutoLODGenerator.Editor
 
         private void OnDisable()
         {
+            _isDisabling = true;
             Selection.selectionChanged -= OnSelectionChanged;
+            AssemblyReloadEvents.beforeAssemblyReload -= OnBeforeAssemblyReload;
+            CancelActiveBatchAndCleanup();
+        }
+
+        private void OnBeforeAssemblyReload()
+        {
+            CancelActiveBatchAndCleanup();
+        }
+
+        private void CancelActiveBatchAndCleanup()
+        {
+            try
+            {
+                _jobRunner?.Dispose();
+            }
+            finally
+            {
+                _isProcessing = false;
+                _processingProgress = 0f;
+                _processingStatus = "";
+                EditorUtility.ClearProgressBar();
+            }
+        }
+
+        private void PruneDestroyedSelectedObjects()
+        {
+            _selectedObjects.RemoveAll(obj => obj == null);
+            if (_singleObject == null)
+            {
+                _singleObject = null;
+            }
         }
 
         private void OnSelectionChanged()
@@ -249,6 +286,8 @@ namespace Plugins.AutoLODGenerator.Editor
 
         private void DrawLODGroupTab()
         {
+            PruneDestroyedSelectedObjects();
+
             _lodGroupScrollPos = EditorGUILayout.BeginScrollView(_lodGroupScrollPos);
             EditorGUILayout.BeginVertical(_boxStyle);
 
@@ -597,24 +636,50 @@ namespace Plugins.AutoLODGenerator.Editor
 
         private void GenerateLODForSelectedObjects()
         {
+            PruneDestroyedSelectedObjects();
             if (_selectedObjects.Count == 0) return;
 
             if (_selectedObjects.Count == 1)
             {
-                _lastResult = LODGeneratorCore.GenerateLODGroup(
-                    _selectedObjects[0],
-                    _settings,
-                    _saveMeshesToAssets,
-                    _meshSavePath);
+                var targetObject = _selectedObjects[0];
+                var targetName = LODJobRunner.GetSafeObjectName(targetObject);
+                var settingsSnapshot = _settings.Clone();
 
-                if (_lastResult.Success)
+                var batchResult = LODJobRunner.RunBatchSynchronously(
+                    new[] { targetObject },
+                    "Auto LOD Generator - Generating LOD Group",
+                    (obj, isCancelled) => LODGeneratorCore.GenerateLODGroup(
+                        obj,
+                        settingsSnapshot,
+                        _saveMeshesToAssets,
+                        _meshSavePath,
+                        isCancelled),
+                    showProgressBar: true);
+
+                if (batchResult.WasCancelled)
                 {
-                    Selection.activeGameObject = _lastResult.GeneratedLODGroup;
-                    Debug.Log($"[Auto LOD] Successfully generated LOD group for '{_selectedObjects[0].name}'");
+                    _lastResult = new LODGenerationResult
+                    {
+                        SourceObject = targetObject,
+                        Success = false,
+                        WasCancelled = true,
+                        ErrorMessage = "Operation cancelled by user."
+                    };
+                    Debug.Log($"[Auto LOD] LOD group generation cancelled for '{targetName}'.");
                 }
-                else
+                else if (batchResult.Results != null && batchResult.Results.Length > 0)
                 {
-                    Debug.LogError($"[Auto LOD] Failed: {_lastResult.ErrorMessage}");
+                    _lastResult = batchResult.Results[0];
+
+                    if (_lastResult.Success)
+                    {
+                        Selection.activeGameObject = _lastResult.GeneratedLODGroup;
+                        Debug.Log($"[Auto LOD] Successfully generated LOD group for '{targetName}'");
+                    }
+                    else
+                    {
+                        Debug.LogError($"[Auto LOD] Failed: {_lastResult.ErrorMessage}");
+                    }
                 }
             }
             else
@@ -669,6 +734,10 @@ namespace Plugins.AutoLODGenerator.Editor
                 {
                     Selection.activeGameObject = _lastResult.GeneratedLODGroup;
                 }
+            }
+            else if (_lastResult.WasCancelled)
+            {
+                EditorGUILayout.HelpBox("LOD generation was cancelled.", MessageType.Warning);
             }
             else
             {
@@ -764,27 +833,52 @@ namespace Plugins.AutoLODGenerator.Editor
             EditorGUILayout.Space(10);
 
             // Simplify button
-            GUI.enabled = isValid;
+            GUI.enabled = isValid && !_isProcessing;
 
             if (GUILayout.Button("Simplify Mesh", GUILayout.Height(30)))
             {
-                var result = LODGeneratorCore.GenerateSimplifiedMesh(
-                    _singleObject,
-                    _simplifyQuality,
-                    "_Simplified",
-                    _saveMeshesToAssets,
-                    _meshSavePath,
-                    _settings);
-                _lastResult = result;
+                var targetObject = _singleObject;
+                var targetName = LODJobRunner.GetSafeObjectName(targetObject);
+                var settingsSnapshot = _settings.Clone();
 
-                if (result.Success)
+                var batchResult = LODJobRunner.RunBatchSynchronously(
+                    new[] { targetObject },
+                    "Auto LOD Generator - Simplifying Mesh",
+                    (obj, isCancelled) => LODGeneratorCore.GenerateSimplifiedMesh(
+                        obj,
+                        _simplifyQuality,
+                        "_Simplified",
+                        _saveMeshesToAssets,
+                        _meshSavePath,
+                        settingsSnapshot,
+                        isCancelled),
+                    showProgressBar: true);
+
+                if (batchResult.WasCancelled)
                 {
-                    Selection.activeGameObject = result.GeneratedLODGroup;
-                    Debug.Log($"[Auto LOD] Successfully simplified '{_singleObject.name}'");
+                    _lastResult = new LODGenerationResult
+                    {
+                        SourceObject = targetObject,
+                        Success = false,
+                        WasCancelled = true,
+                        ErrorMessage = "Operation cancelled by user."
+                    };
+                    Debug.Log($"[Auto LOD] Mesh simplification cancelled for '{targetName}'.");
                 }
-                else
+                else if (batchResult.Results != null && batchResult.Results.Length > 0)
                 {
-                    Debug.LogError($"[Auto LOD] Failed: {result.ErrorMessage}");
+                    var result = batchResult.Results[0];
+                    _lastResult = result;
+
+                    if (result.Success)
+                    {
+                        Selection.activeGameObject = result.GeneratedLODGroup;
+                        Debug.Log($"[Auto LOD] Successfully simplified '{targetName}'");
+                    }
+                    else
+                    {
+                        Debug.LogError($"[Auto LOD] Failed: {result.ErrorMessage}");
+                    }
                 }
 
                 Repaint();
@@ -824,6 +918,10 @@ namespace Plugins.AutoLODGenerator.Editor
                     EditorGUILayout.LabelField($"Saved to: {_lastResult.SavedMeshPaths[0]}", EditorStyles.miniLabel);
                 }
             }
+            else if (_lastResult.WasCancelled)
+            {
+                EditorGUILayout.HelpBox("Mesh simplification was cancelled.", MessageType.Warning);
+            }
             else
             {
                 EditorGUILayout.HelpBox(_lastResult.ErrorMessage, MessageType.Error);
@@ -838,6 +936,8 @@ namespace Plugins.AutoLODGenerator.Editor
 
         private void DrawBatchTab()
         {
+            PruneDestroyedSelectedObjects();
+
             _batchScrollPos = EditorGUILayout.BeginScrollView(_batchScrollPos);
             EditorGUILayout.BeginVertical(_boxStyle);
 
@@ -915,13 +1015,23 @@ namespace Plugins.AutoLODGenerator.Editor
 
             EditorGUILayout.Space(10);
 
-            // Progress bar
+            // Progress bar and cancel button
             if (_isProcessing)
             {
+                EditorGUILayout.BeginHorizontal();
                 EditorGUI.ProgressBar(
-                    EditorGUILayout.GetControlRect(GUILayout.Height(20)),
+                    EditorGUILayout.GetControlRect(GUILayout.Height(20), GUILayout.ExpandWidth(true)),
                     _processingProgress,
                     _processingStatus);
+
+                var isCancelling = _jobRunner != null && _jobRunner.State == LODJobState.Cancelling;
+                GUI.enabled = _jobRunner != null && _jobRunner.State == LODJobState.Running;
+                if (GUILayout.Button(isCancelling ? "Cancelling..." : "Cancel", GUILayout.Width(80), GUILayout.Height(20)))
+                {
+                    _jobRunner.Cancel();
+                }
+                GUI.enabled = true;
+                EditorGUILayout.EndHorizontal();
             }
 
             // Process button
@@ -947,68 +1057,79 @@ namespace Plugins.AutoLODGenerator.Editor
 
         private void ProcessBatch()
         {
+            if (_jobRunner == null)
+            {
+                _jobRunner = new LODJobRunner();
+            }
+
+            if (_jobRunner.IsRunning)
+            {
+                return;
+            }
+
             _isProcessing = true;
             _processingProgress = 0f;
             _processingStatus = "Starting...";
 
             var objects = _selectedObjects.ToArray();
             var settings = _settings.Clone();
-            var results = new List<LODGenerationResult>();
-            var index = 0;
-            var successCount = 0;
-            var failureCount = 0;
-            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            var saveMeshesToAssets = _saveMeshesToAssets;
+            var meshSavePath = _meshSavePath;
 
-            void ProcessNext()
-            {
-                if (index >= objects.Length)
+            var started = _jobRunner.StartBatch(
+                objects,
+                (obj, isCancelled) => LODGeneratorCore.GenerateLODGroup(
+                    obj,
+                    settings,
+                    saveMeshesToAssets,
+                    meshSavePath,
+                    isCancelled),
+                (progress, status) =>
                 {
-                    EditorApplication.update -= ProcessNext;
-                    stopwatch.Stop();
-
-                    _lastBatchResult = new BatchProcessingResult
+                    _processingProgress = progress;
+                    _processingStatus = status;
+                    if (!_isDisabling)
                     {
-                        TotalObjects = objects.Length,
-                        SuccessCount = successCount,
-                        FailureCount = failureCount,
-                        Results = results.ToArray(),
-                        ProcessingTimeSeconds = (float)stopwatch.Elapsed.TotalSeconds
-                    };
-
+                        Repaint();
+                    }
+                },
+                batchResult =>
+                {
+                    _lastBatchResult = batchResult;
                     _isProcessing = false;
-                    _processingProgress = 1f;
-                    _processingStatus = "Complete!";
+                    _processingProgress = batchResult.WasCancelled ? _processingProgress : 1f;
+                    _processingStatus = batchResult.WasCancelled ? "Cancelled" : "Complete!";
 
-                    if (_lastBatchResult.AllSucceeded)
+                    if (batchResult.WasCancelled)
                     {
-                        Debug.Log($"[Auto LOD] Batch processing complete: {successCount} objects processed in {_lastBatchResult.ProcessingTimeSeconds:F2}s");
+                        Debug.LogWarning(
+                            $"[Auto LOD] Batch processing cancelled: {batchResult.SuccessCount} succeeded, " +
+                            $"{batchResult.FailureCount} failed, {batchResult.SkippedCount} skipped " +
+                            $"in {batchResult.ProcessingTimeSeconds:F2}s");
+                    }
+                    else if (batchResult.AllSucceeded)
+                    {
+                        Debug.Log(
+                            $"[Auto LOD] Batch processing complete: {batchResult.SuccessCount} objects processed " +
+                            $"in {batchResult.ProcessingTimeSeconds:F2}s");
                     }
                     else
                     {
-                        Debug.LogWarning($"[Auto LOD] Batch processing complete with errors: {successCount} succeeded, {failureCount} failed");
+                        Debug.LogWarning(
+                            $"[Auto LOD] Batch processing complete with errors: {batchResult.SuccessCount} succeeded, " +
+                            $"{batchResult.FailureCount} failed");
                     }
 
-                    Repaint();
-                    return;
-                }
+                    if (!_isDisabling)
+                    {
+                        Repaint();
+                    }
+                });
 
-                var obj = objects[index];
-                _processingProgress = (float)index / objects.Length;
-                _processingStatus = $"Processing {obj.name}... ({index + 1}/{objects.Length})";
-
-                var result = LODGeneratorCore.GenerateLODGroup(obj, settings, _saveMeshesToAssets, _meshSavePath);
-                results.Add(result);
-
-                if (result.Success)
-                    successCount++;
-                else
-                    failureCount++;
-
-                index++;
-                Repaint();
+            if (!started)
+            {
+                _isProcessing = false;
             }
-
-            EditorApplication.update += ProcessNext;
         }
 
         private void DrawBatchResults()
@@ -1016,14 +1137,28 @@ namespace Plugins.AutoLODGenerator.Editor
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
             DrawSectionHeader("Batch Results");
 
-            var msgType = _lastBatchResult.AllSucceeded ? MessageType.Info : MessageType.Warning;
-            EditorGUILayout.HelpBox(
-                $"Processed {_lastBatchResult.TotalObjects} objects in {_lastBatchResult.ProcessingTimeSeconds:F2}s\n" +
-                $"Success: {_lastBatchResult.SuccessCount} | Failed: {_lastBatchResult.FailureCount}",
-                msgType);
+            if (_lastBatchResult.WasCancelled)
+            {
+                var processedCount = _lastBatchResult.SuccessCount + _lastBatchResult.FailureCount;
+                EditorGUILayout.HelpBox(
+                    $"Batch processing cancelled ({processedCount}/{_lastBatchResult.TotalObjects} processed in {_lastBatchResult.ProcessingTimeSeconds:F2}s)\n" +
+                    $"Success: {_lastBatchResult.SuccessCount} | Failed: {_lastBatchResult.FailureCount} | Skipped: {_lastBatchResult.SkippedCount}",
+                    MessageType.Warning);
+            }
+            else
+            {
+                var msgType = _lastBatchResult.AllSucceeded ? MessageType.Info : MessageType.Warning;
+                EditorGUILayout.HelpBox(
+                    $"Processed {_lastBatchResult.TotalObjects} objects in {_lastBatchResult.ProcessingTimeSeconds:F2}s\n" +
+                    $"Success: {_lastBatchResult.SuccessCount} | Failed: {_lastBatchResult.FailureCount}",
+                    msgType);
+            }
 
             // Show failures
-            var failures = _lastBatchResult.Results.Where(r => !r.Success).ToList();
+            var failures = _lastBatchResult.Results != null
+                ? _lastBatchResult.Results.Where(r => !r.Success).ToList()
+                : new List<LODGenerationResult>();
+
             if (failures.Count > 0)
             {
                 EditorGUILayout.LabelField("Failures:", EditorStyles.boldLabel);
@@ -1031,7 +1166,8 @@ namespace Plugins.AutoLODGenerator.Editor
 
                 foreach (var failure in failures)
                 {
-                    EditorGUILayout.LabelField($"- {failure.SourceObject?.name}: {failure.ErrorMessage}");
+                    var objectName = LODJobRunner.GetSafeObjectName(failure.SourceObject);
+                    EditorGUILayout.LabelField($"- {objectName}: {failure.ErrorMessage}");
                 }
 
                 EditorGUILayout.EndScrollView();

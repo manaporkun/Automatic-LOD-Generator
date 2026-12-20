@@ -28,12 +28,14 @@ namespace Plugins.AutoLODGenerator.Editor
         /// <param name="settings">LOD generation settings.</param>
         /// <param name="saveMeshesToAssets">Whether to save generated meshes as asset files.</param>
         /// <param name="meshSavePath">Custom path for saving meshes (optional).</param>
+        /// <param name="isCancelled">Optional callback returning true when the operation should cancel and roll back.</param>
         /// <returns>Result containing the generated LOD group and statistics.</returns>
         public static LODGenerationResult GenerateLODGroup(
             GameObject sourceObject,
             LODGeneratorSettings settings,
             bool saveMeshesToAssets = false,
-            string meshSavePath = null)
+            string meshSavePath = null,
+            Func<bool> isCancelled = null)
         {
             var result = new LODGenerationResult
             {
@@ -41,8 +43,14 @@ namespace Plugins.AutoLODGenerator.Editor
                 Success = false
             };
 
+            GameObject lodGroupObject = null;
+            var createdAssetPaths = new List<string>();
+            var createdInMemoryMeshes = new List<Mesh>();
+
             try
             {
+                ThrowIfCancelled(isCancelled);
+
                 // Validate input
                 if (sourceObject == null)
                 {
@@ -59,7 +67,7 @@ namespace Plugins.AutoLODGenerator.Editor
 
                 if (rendererType == MeshRendererType.Composite)
                 {
-                    return GenerateCompositeLODGroup(sourceObject, settings, saveMeshesToAssets, meshSavePath);
+                    return GenerateCompositeLODGroup(sourceObject, settings, saveMeshesToAssets, meshSavePath, isCancelled);
                 }
 
                 settings.Validate();
@@ -104,8 +112,10 @@ namespace Plugins.AutoLODGenerator.Editor
                     result.SavedMeshPaths = new string[settings.lodLevelCount];
                 }
 
+                ThrowIfCancelled(isCancelled);
+
                 // Create parent LOD group object
-                var lodGroupObject = new GameObject($"{sourceObject.name}_LODGroup")
+                lodGroupObject = new GameObject($"{sourceObject.name}_LODGroup")
                 {
                     transform =
                     {
@@ -127,6 +137,8 @@ namespace Plugins.AutoLODGenerator.Editor
                 // Generate each LOD level
                 for (var i = 0; i < settings.lodLevelCount; i++)
                 {
+                    ThrowIfCancelled(isCancelled);
+
                     var quality = settings.GetQualityFactor(i);
                     var screenHeight = settings.GetScreenTransitionHeight(i);
 
@@ -141,7 +153,10 @@ namespace Plugins.AutoLODGenerator.Editor
                         // Simplify mesh for this LOD level
                         lodMesh = SimplifyMesh(originalMesh, quality, simplificationOptions);
                         lodMesh.name = $"{originalMesh.name}_LOD{i}";
+                        createdInMemoryMeshes.Add(lodMesh);
                     }
+
+                    ThrowIfCancelled(isCancelled);
 
                     result.LODVertexCounts[i] = lodMesh.vertexCount;
                     result.LODTriangleCounts[i] = GetTriangleCount(lodMesh);
@@ -155,6 +170,7 @@ namespace Plugins.AutoLODGenerator.Editor
                         // Reload the saved mesh
                         if (!string.IsNullOrEmpty(savedPath))
                         {
+                            createdAssetPaths.Add(savedPath);
                             var savedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
                             if (savedMesh != null)
                             {
@@ -193,6 +209,8 @@ namespace Plugins.AutoLODGenerator.Editor
                     lods[i] = new LOD(screenHeight, new[] { lodRenderer });
                 }
 
+                ThrowIfCancelled(isCancelled);
+
                 // Add culled level if enabled
                 if (settings.includeCulledLevel)
                 {
@@ -208,8 +226,17 @@ namespace Plugins.AutoLODGenerator.Editor
                 result.GeneratedLODGroup = lodGroupObject;
                 result.Success = true;
             }
+            catch (OperationCanceledException)
+            {
+                RollbackGeneration(lodGroupObject, createdAssetPaths, createdInMemoryMeshes);
+                ResetResultArtifacts(result);
+                result.WasCancelled = true;
+                result.ErrorMessage = "Operation cancelled by user.";
+            }
             catch (Exception ex)
             {
+                RollbackGeneration(lodGroupObject, createdAssetPaths, createdInMemoryMeshes);
+                ResetResultArtifacts(result);
                 result.ErrorMessage = $"Error generating LOD group: {ex.Message}";
                 Debug.LogException(ex);
             }
@@ -221,7 +248,8 @@ namespace Plugins.AutoLODGenerator.Editor
             GameObject sourceObject,
             LODGeneratorSettings settings,
             bool saveMeshesToAssets = false,
-            string meshSavePath = null)
+            string meshSavePath = null,
+            Func<bool> isCancelled = null)
         {
             var result = new LODGenerationResult
             {
@@ -229,8 +257,14 @@ namespace Plugins.AutoLODGenerator.Editor
                 Success = false
             };
 
+            GameObject lodGroupObject = null;
+            var createdAssetPaths = new List<string>();
+            var createdInMemoryMeshes = new List<Mesh>();
+
             try
             {
+                ThrowIfCancelled(isCancelled);
+
                 settings.Validate();
 
                 var sourceRenderers = GetCompositeRendererData(sourceObject);
@@ -258,8 +292,10 @@ namespace Plugins.AutoLODGenerator.Editor
                     EnsureDirectoryExists(meshSavePath);
                 }
 
+                ThrowIfCancelled(isCancelled);
+
                 var originalTransform = sourceObject.transform;
-                var lodGroupObject = new GameObject($"{sourceObject.name}_LODGroup")
+                lodGroupObject = new GameObject($"{sourceObject.name}_LODGroup")
                 {
                     transform =
                     {
@@ -277,6 +313,8 @@ namespace Plugins.AutoLODGenerator.Editor
 
                 for (var i = 0; i < settings.lodLevelCount; i++)
                 {
+                    ThrowIfCancelled(isCancelled);
+
                     var quality = settings.GetQualityFactor(i);
                     var screenHeight = settings.GetScreenTransitionHeight(i);
                     var levelRoot = CreateCompositeLevelRoot(sourceObject, lodGroupObject.transform, i);
@@ -288,6 +326,8 @@ namespace Plugins.AutoLODGenerator.Editor
 
                     foreach (var sourceRenderer in sourceRenderers)
                     {
+                        ThrowIfCancelled(isCancelled);
+
                         var lodMesh = i == 0
                             ? sourceRenderer.Mesh
                             : SimplifyMesh(sourceRenderer.Mesh, quality, simplificationOptions);
@@ -295,7 +335,10 @@ namespace Plugins.AutoLODGenerator.Editor
                         if (i > 0)
                         {
                             lodMesh.name = $"{sourceRenderer.Mesh.name}_LOD{i}";
+                            createdInMemoryMeshes.Add(lodMesh);
                         }
+
+                        ThrowIfCancelled(isCancelled);
 
                         result.LODVertexCounts[i] += lodMesh.vertexCount;
                         result.LODTriangleCounts[i] += GetTriangleCount(lodMesh);
@@ -306,6 +349,7 @@ namespace Plugins.AutoLODGenerator.Editor
                             var savedPath = SaveMeshAsset(lodMesh, meshSavePath, meshName);
                             if (!string.IsNullOrEmpty(savedPath))
                             {
+                                createdAssetPaths.Add(savedPath);
                                 savedMeshPaths.Add(savedPath);
                                 var savedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
                                 if (savedMesh != null)
@@ -329,6 +373,8 @@ namespace Plugins.AutoLODGenerator.Editor
                     lods[i] = new LOD(screenHeight, lodRenderers.ToArray());
                 }
 
+                ThrowIfCancelled(isCancelled);
+
                 if (settings.includeCulledLevel)
                 {
                     lods[settings.lodLevelCount] = new LOD(settings.culledTransitionHeight, Array.Empty<Renderer>());
@@ -344,8 +390,17 @@ namespace Plugins.AutoLODGenerator.Editor
                 result.GeneratedLODGroup = lodGroupObject;
                 result.Success = true;
             }
+            catch (OperationCanceledException)
+            {
+                RollbackGeneration(lodGroupObject, createdAssetPaths, createdInMemoryMeshes);
+                ResetResultArtifacts(result);
+                result.WasCancelled = true;
+                result.ErrorMessage = "Operation cancelled by user.";
+            }
             catch (Exception ex)
             {
+                RollbackGeneration(lodGroupObject, createdAssetPaths, createdInMemoryMeshes);
+                ResetResultArtifacts(result);
                 result.ErrorMessage = $"Error generating composite LOD group: {ex.Message}";
                 Debug.LogException(ex);
             }
@@ -431,6 +486,7 @@ namespace Plugins.AutoLODGenerator.Editor
         /// <param name="settings">Optional settings; only simplification-related fields
         /// (preserveBorders, preserveSeams, preserveFoldovers, enableSmartLink,
         /// vertexLinkDistance) are used. Validated before use.</param>
+        /// <param name="isCancelled">Optional callback returning true when the operation should cancel and roll back.</param>
         /// <returns>Result containing the simplified mesh object and statistics.</returns>
         public static LODGenerationResult GenerateSimplifiedMesh(
             GameObject sourceObject,
@@ -438,7 +494,8 @@ namespace Plugins.AutoLODGenerator.Editor
             string suffix = "_Simplified",
             bool saveMeshToAssets = false,
             string meshSavePath = null,
-            LODGeneratorSettings settings = null)
+            LODGeneratorSettings settings = null,
+            Func<bool> isCancelled = null)
         {
             var result = new LODGenerationResult
             {
@@ -446,8 +503,14 @@ namespace Plugins.AutoLODGenerator.Editor
                 Success = false
             };
 
+            GameObject simplifiedObject = null;
+            var createdAssetPaths = new List<string>();
+            var createdInMemoryMeshes = new List<Mesh>();
+
             try
             {
+                ThrowIfCancelled(isCancelled);
+
                 // Validate input
                 if (sourceObject == null)
                 {
@@ -470,7 +533,8 @@ namespace Plugins.AutoLODGenerator.Editor
                         suffix,
                         saveMeshToAssets,
                         meshSavePath,
-                        settings);
+                        settings,
+                        isCancelled);
                 }
 
                 quality = Mathf.Clamp01(quality);
@@ -487,10 +551,15 @@ namespace Plugins.AutoLODGenerator.Editor
                 result.OriginalVertexCount = originalMesh.vertexCount;
                 result.OriginalTriangleCount = GetTriangleCount(originalMesh);
 
+                ThrowIfCancelled(isCancelled);
+
                 // Simplify mesh
                 settings?.Validate();
                 var simplifiedMesh = SimplifyMesh(originalMesh, quality, settings?.CreateSimplificationOptions());
                 simplifiedMesh.name = $"{originalMesh.name}{suffix}";
+                createdInMemoryMeshes.Add(simplifiedMesh);
+
+                ThrowIfCancelled(isCancelled);
 
                 result.LODVertexCounts = new[] { simplifiedMesh.vertexCount };
                 result.LODTriangleCounts = new[] { GetTriangleCount(simplifiedMesh) };
@@ -511,6 +580,7 @@ namespace Plugins.AutoLODGenerator.Editor
                     // Reload the saved mesh
                     if (!string.IsNullOrEmpty(savedPath))
                     {
+                        createdAssetPaths.Add(savedPath);
                         var savedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
                         if (savedMesh != null)
                         {
@@ -519,10 +589,12 @@ namespace Plugins.AutoLODGenerator.Editor
                     }
                 }
 
+                ThrowIfCancelled(isCancelled);
+
                 result.GeneratedMeshes = new[] { simplifiedMesh };
 
                 // Create simplified GameObject
-                var simplifiedObject = new GameObject($"{sourceObject.name}{suffix}")
+                simplifiedObject = new GameObject($"{sourceObject.name}{suffix}")
                 {
                     transform =
                     {
@@ -561,8 +633,17 @@ namespace Plugins.AutoLODGenerator.Editor
                 result.GeneratedLODGroup = simplifiedObject;
                 result.Success = true;
             }
+            catch (OperationCanceledException)
+            {
+                RollbackGeneration(simplifiedObject, createdAssetPaths, createdInMemoryMeshes);
+                ResetResultArtifacts(result);
+                result.WasCancelled = true;
+                result.ErrorMessage = "Operation cancelled by user.";
+            }
             catch (Exception ex)
             {
+                RollbackGeneration(simplifiedObject, createdAssetPaths, createdInMemoryMeshes);
+                ResetResultArtifacts(result);
                 result.ErrorMessage = $"Error simplifying mesh: {ex.Message}";
                 Debug.LogException(ex);
             }
@@ -576,7 +657,8 @@ namespace Plugins.AutoLODGenerator.Editor
             string suffix = "_Simplified",
             bool saveMeshToAssets = false,
             string meshSavePath = null,
-            LODGeneratorSettings settings = null)
+            LODGeneratorSettings settings = null,
+            Func<bool> isCancelled = null)
         {
             var result = new LODGenerationResult
             {
@@ -584,8 +666,14 @@ namespace Plugins.AutoLODGenerator.Editor
                 Success = false
             };
 
+            GameObject simplifiedObject = null;
+            var createdAssetPaths = new List<string>();
+            var createdInMemoryMeshes = new List<Mesh>();
+
             try
             {
+                ThrowIfCancelled(isCancelled);
+
                 var sourceRenderers = GetCompositeRendererData(sourceObject);
                 if (sourceRenderers.Count == 0)
                 {
@@ -614,8 +702,10 @@ namespace Plugins.AutoLODGenerator.Editor
                     EnsureDirectoryExists(meshSavePath);
                 }
 
+                ThrowIfCancelled(isCancelled);
+
                 var originalTransform = sourceObject.transform;
-                var simplifiedObject = new GameObject($"{sourceObject.name}{suffix}")
+                simplifiedObject = new GameObject($"{sourceObject.name}{suffix}")
                 {
                     transform =
                     {
@@ -632,11 +722,16 @@ namespace Plugins.AutoLODGenerator.Editor
 
                 foreach (var sourceRenderer in sourceRenderers)
                 {
+                    ThrowIfCancelled(isCancelled);
+
                     var simplifiedMesh = SimplifyMesh(
                         sourceRenderer.Mesh,
                         quality,
                         settings?.CreateSimplificationOptions());
                     simplifiedMesh.name = $"{sourceRenderer.Mesh.name}{suffix}";
+                    createdInMemoryMeshes.Add(simplifiedMesh);
+
+                    ThrowIfCancelled(isCancelled);
 
                     result.LODVertexCounts[0] += simplifiedMesh.vertexCount;
                     result.LODTriangleCounts[0] += GetTriangleCount(simplifiedMesh);
@@ -647,6 +742,7 @@ namespace Plugins.AutoLODGenerator.Editor
                         var savedPath = SaveMeshAsset(simplifiedMesh, meshSavePath, meshName);
                         if (!string.IsNullOrEmpty(savedPath))
                         {
+                            createdAssetPaths.Add(savedPath);
                             savedMeshPaths.Add(savedPath);
                             var savedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
                             if (savedMesh != null)
@@ -666,6 +762,8 @@ namespace Plugins.AutoLODGenerator.Editor
                     CreateCompositeRenderer(sourceRenderer, targetTransform.gameObject, simplifiedMesh);
                 }
 
+                ThrowIfCancelled(isCancelled);
+
                 Undo.RegisterCreatedObjectUndo(simplifiedObject, $"Simplify {sourceObject.name}");
 
                 result.GeneratedMeshes = generatedMeshes.ToArray();
@@ -673,8 +771,17 @@ namespace Plugins.AutoLODGenerator.Editor
                 result.GeneratedLODGroup = simplifiedObject;
                 result.Success = true;
             }
+            catch (OperationCanceledException)
+            {
+                RollbackGeneration(simplifiedObject, createdAssetPaths, createdInMemoryMeshes);
+                ResetResultArtifacts(result);
+                result.WasCancelled = true;
+                result.ErrorMessage = "Operation cancelled by user.";
+            }
             catch (Exception ex)
             {
+                RollbackGeneration(simplifiedObject, createdAssetPaths, createdInMemoryMeshes);
+                ResetResultArtifacts(result);
                 result.ErrorMessage = $"Error simplifying composite mesh: {ex.Message}";
                 Debug.LogException(ex);
             }
@@ -725,45 +832,23 @@ namespace Plugins.AutoLODGenerator.Editor
         /// <param name="progressCallback">Optional callback for progress updates (0.0 to 1.0).</param>
         /// <param name="saveMeshesToAssets">Whether to save generated meshes as asset files.</param>
         /// <param name="meshSavePath">Custom path for saving meshes (optional).</param>
+        /// <param name="isCancelled">Optional callback returning true when the batch should cancel.</param>
         /// <returns>Batch processing result with statistics.</returns>
         public static BatchProcessingResult ProcessBatch(
             GameObject[] sourceObjects,
             LODGeneratorSettings settings,
             Action<float, string> progressCallback = null,
             bool saveMeshesToAssets = false,
-            string meshSavePath = null)
+            string meshSavePath = null,
+            Func<bool> isCancelled = null)
         {
-            var stopwatch = Stopwatch.StartNew();
-            var results = new List<LODGenerationResult>();
-            var successCount = 0;
-            var failureCount = 0;
-
-            for (var i = 0; i < sourceObjects.Length; i++)
-            {
-                var obj = sourceObjects[i];
-                var progress = (float)i / sourceObjects.Length;
-                progressCallback?.Invoke(progress, $"Processing {obj.name}... ({i + 1}/{sourceObjects.Length})");
-
-                var result = GenerateLODGroup(obj, settings, saveMeshesToAssets, meshSavePath);
-                results.Add(result);
-
-                if (result.Success)
-                    successCount++;
-                else
-                    failureCount++;
-            }
-
-            stopwatch.Stop();
-            progressCallback?.Invoke(1f, "Complete!");
-
-            return new BatchProcessingResult
-            {
-                TotalObjects = sourceObjects.Length,
-                SuccessCount = successCount,
-                FailureCount = failureCount,
-                Results = results.ToArray(),
-                ProcessingTimeSeconds = (float)stopwatch.Elapsed.TotalSeconds
-            };
+            return LODJobRunner.RunBatchSynchronously(
+                sourceObjects,
+                "Auto LOD Generator - Batch Processing",
+                (obj, cancelCheck) => GenerateLODGroup(obj, settings, saveMeshesToAssets, meshSavePath, cancelCheck),
+                progressCallback,
+                isCancelled,
+                showProgressBar: false);
         }
 
         #endregion
@@ -1373,6 +1458,57 @@ namespace Plugins.AutoLODGenerator.Editor
             destination.receiveShadows = source.receiveShadows;
             destination.lightProbeUsage = source.lightProbeUsage;
             destination.reflectionProbeUsage = source.reflectionProbeUsage;
+        }
+
+        private static void ThrowIfCancelled(Func<bool> isCancelled)
+        {
+            if (isCancelled != null && isCancelled())
+            {
+                throw new OperationCanceledException("Operation cancelled by user.");
+            }
+        }
+
+        private static void RollbackGeneration(
+            GameObject createdRoot,
+            List<string> createdAssetPaths,
+            List<Mesh> createdInMemoryMeshes)
+        {
+            if (createdRoot != null)
+            {
+                Object.DestroyImmediate(createdRoot);
+            }
+
+            if (createdAssetPaths != null && createdAssetPaths.Count > 0)
+            {
+                foreach (var assetPath in createdAssetPaths)
+                {
+                    if (!string.IsNullOrEmpty(assetPath))
+                    {
+                        AssetDatabase.DeleteAsset(assetPath);
+                    }
+                }
+
+                AssetDatabase.SaveAssets();
+            }
+
+            if (createdInMemoryMeshes != null)
+            {
+                foreach (var mesh in createdInMemoryMeshes)
+                {
+                    if (mesh != null && !AssetDatabase.Contains(mesh))
+                    {
+                        Object.DestroyImmediate(mesh);
+                    }
+                }
+            }
+        }
+
+        private static void ResetResultArtifacts(LODGenerationResult result)
+        {
+            result.Success = false;
+            result.GeneratedLODGroup = null;
+            result.GeneratedMeshes = null;
+            result.SavedMeshPaths = null;
         }
 
         #endregion

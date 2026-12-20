@@ -42,31 +42,38 @@ namespace Plugins.AutoLODGenerator.Editor
             var settings = new LODGeneratorSettings();
             settings.ApplyPreset(LODPreset.Balanced);
 
-            var successCount = 0;
-            var failCount = 0;
+            var batchResult = LODJobRunner.RunBatchSynchronously(
+                selectedObjects,
+                "Auto LOD Generator - Generating LOD Groups",
+                (obj, isCancelled) =>
+                {
+                    var result = LODGeneratorCore.GenerateLODGroup(obj, settings, false, null, isCancelled);
+                    var objectName = LODJobRunner.GetSafeObjectName(obj);
+                    if (result.Success)
+                    {
+                        Debug.Log($"[Auto LOD] Generated LOD group for '{objectName}'");
+                    }
+                    else if (!result.WasCancelled)
+                    {
+                        Debug.LogWarning($"[Auto LOD] Failed to generate LOD for '{objectName}': {result.ErrorMessage}");
+                    }
+                    return result;
+                },
+                showProgressBar: true);
 
-            foreach (var obj in selectedObjects)
+            if (batchResult.WasCancelled)
             {
-                var result = LODGeneratorCore.GenerateLODGroup(obj, settings);
-                if (result.Success)
-                {
-                    successCount++;
-                    Debug.Log($"[Auto LOD] Generated LOD group for '{obj.name}'");
-                }
-                else
-                {
-                    failCount++;
-                    Debug.LogWarning($"[Auto LOD] Failed to generate LOD for '{obj.name}': {result.ErrorMessage}");
-                }
+                Debug.LogWarning(
+                    $"[Auto LOD] Cancelled after generating {batchResult.SuccessCount}/{batchResult.TotalObjects} LOD group(s) " +
+                    $"({batchResult.FailureCount} failed, {batchResult.SkippedCount} skipped)");
             }
-
-            if (failCount == 0)
+            else if (batchResult.FailureCount == 0)
             {
-                Debug.Log($"[Auto LOD] Successfully generated {successCount} LOD group(s)");
+                Debug.Log($"[Auto LOD] Successfully generated {batchResult.SuccessCount} LOD group(s)");
             }
             else
             {
-                Debug.LogWarning($"[Auto LOD] Generated {successCount} LOD group(s), {failCount} failed");
+                Debug.LogWarning($"[Auto LOD] Generated {batchResult.SuccessCount} LOD group(s), {batchResult.FailureCount} failed");
             }
         }
 
@@ -92,18 +99,7 @@ namespace Plugins.AutoLODGenerator.Editor
                 return;
             }
 
-            foreach (var obj in selectedObjects)
-            {
-                var result = LODGeneratorCore.GenerateSimplifiedMesh(obj, 0.5f);
-                if (result.Success)
-                {
-                    Debug.Log($"[Auto LOD] Simplified '{obj.name}': {result.OriginalVertexCount} -> {result.LODVertexCounts[0]} vertices");
-                }
-                else
-                {
-                    Debug.LogWarning($"[Auto LOD] Failed to simplify '{obj.name}': {result.ErrorMessage}");
-                }
-            }
+            SimplifyObjects(selectedObjects, 0.5f);
         }
 
         [MenuItem(MenuRoot + "/Quick Simplify (50%)", true)]
@@ -302,40 +298,74 @@ namespace Plugins.AutoLODGenerator.Editor
             var settings = new LODGeneratorSettings();
             settings.ApplyPreset(preset);
 
-            var successCount = 0;
+            var batchResult = LODJobRunner.RunBatchSynchronously(
+                selectedObjects,
+                $"Auto LOD Generator - {preset} Preset",
+                (obj, isCancelled) =>
+                {
+                    var result = LODGeneratorCore.GenerateLODGroup(obj, settings, false, null, isCancelled);
+                    var objectName = LODJobRunner.GetSafeObjectName(obj);
+                    if (result.Success)
+                    {
+                        Debug.Log($"[Auto LOD] Generated LOD group for '{objectName}' using {preset} preset");
+                    }
+                    else if (!result.WasCancelled)
+                    {
+                        Debug.LogWarning($"[Auto LOD] Failed: {result.ErrorMessage}");
+                    }
+                    return result;
+                },
+                showProgressBar: true);
 
-            foreach (var obj in selectedObjects)
+            if (batchResult.WasCancelled)
             {
-                var result = LODGeneratorCore.GenerateLODGroup(obj, settings);
-                if (result.Success)
-                {
-                    successCount++;
-                    Debug.Log($"[Auto LOD] Generated LOD group for '{obj.name}' using {preset} preset");
-                }
-                else
-                {
-                    Debug.LogWarning($"[Auto LOD] Failed: {result.ErrorMessage}");
-                }
+                Debug.LogWarning(
+                    $"[Auto LOD] Cancelled {preset} preset generation: {batchResult.SuccessCount}/{batchResult.TotalObjects} completed, " +
+                    $"{batchResult.SkippedCount} skipped");
             }
-
-            Debug.Log($"[Auto LOD] Generated {successCount}/{selectedObjects.Length} LOD groups with {preset} preset");
+            else
+            {
+                Debug.Log($"[Auto LOD] Generated {batchResult.SuccessCount}/{batchResult.TotalObjects} LOD groups with {preset} preset");
+            }
         }
 
         private static void SimplifySelected(float quality)
         {
             var selectedObjects = GetValidSelectedObjects();
-
-            foreach (var obj in selectedObjects)
+            if (selectedObjects.Length == 0)
             {
-                var result = LODGeneratorCore.GenerateSimplifiedMesh(obj, quality);
-                if (result.Success)
+                return;
+            }
+
+            SimplifyObjects(selectedObjects, quality);
+        }
+
+        private static void SimplifyObjects(GameObject[] selectedObjects, float quality)
+        {
+            var batchResult = LODJobRunner.RunBatchSynchronously(
+                selectedObjects,
+                $"Auto LOD Generator - Simplifying ({quality * 100f:F0}%)",
+                (obj, isCancelled) =>
                 {
-                    Debug.Log($"[Auto LOD] Simplified '{obj.name}' to {quality * 100}%: {result.OriginalVertexCount} -> {result.LODVertexCounts[0]} vertices");
-                }
-                else
-                {
-                    Debug.LogWarning($"[Auto LOD] Failed to simplify '{obj.name}': {result.ErrorMessage}");
-                }
+                    var result = LODGeneratorCore.GenerateSimplifiedMesh(obj, quality, "_Simplified", false, null, null, isCancelled);
+                    var objectName = LODJobRunner.GetSafeObjectName(obj);
+                    if (result.Success)
+                    {
+                        Debug.Log($"[Auto LOD] Simplified '{objectName}' to {quality * 100f:F0}%: {result.OriginalVertexCount} -> {result.LODVertexCounts[0]} vertices");
+                    }
+                    else if (!result.WasCancelled)
+                    {
+                        Debug.LogWarning($"[Auto LOD] Failed to simplify '{objectName}': {result.ErrorMessage}");
+                    }
+                    return result;
+                },
+                showProgressBar: true);
+
+            if (batchResult.WasCancelled)
+            {
+                Debug.LogWarning(
+                    $"[Auto LOD] Cancelled simplification: {batchResult.SuccessCount}/{batchResult.TotalObjects} completed, " +
+                    $"{batchResult.SkippedCount} skipped");
             }
         }
 

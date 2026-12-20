@@ -547,6 +547,7 @@ namespace Plugins.AutoLODGenerator.Editor
         public GameObject SourceObject { get; set; }
         public GameObject GeneratedLODGroup { get; set; }
         public bool Success { get; set; }
+        public bool WasCancelled { get; set; }
         public string ErrorMessage { get; set; }
         public int OriginalVertexCount { get; set; }
         public int[] LODVertexCounts { get; set; }
@@ -573,10 +574,12 @@ namespace Plugins.AutoLODGenerator.Editor
         public int TotalObjects { get; set; }
         public int SuccessCount { get; set; }
         public int FailureCount { get; set; }
+        public int SkippedCount { get; set; }
+        public bool WasCancelled { get; set; }
         public LODGenerationResult[] Results { get; set; }
         public float ProcessingTimeSeconds { get; set; }
 
-        public bool AllSucceeded => FailureCount == 0;
+        public bool AllSucceeded => FailureCount == 0 && !WasCancelled && SkippedCount == 0;
     }
 
     /// <summary>
