@@ -156,15 +156,18 @@ namespace Plugins.AutoLODGenerator.Editor
             var selectedObjects = Selection.gameObjects;
             var savedCount = 0;
 
-            foreach (var obj in selectedObjects)
+            using (LODGeneratorCore.BeginAssetBatchScope())
             {
-                if (obj.GetComponent<LODGroup>() == null) continue;
-
-                var paths = LODGeneratorCore.SaveLODMeshesToAssets(obj);
-                if (paths.Length > 0)
+                foreach (var obj in selectedObjects)
                 {
-                    savedCount++;
-                    Debug.Log($"[Auto LOD] Saved meshes for '{obj.name}' - {paths.Length} mesh(es) saved.");
+                    if (obj.GetComponent<LODGroup>() == null) continue;
+
+                    var paths = LODGeneratorCore.SaveLODMeshesToAssets(obj);
+                    if (paths.Length > 0)
+                    {
+                        savedCount++;
+                        Debug.Log($"[Auto LOD] Saved meshes for '{obj.name}' - {paths.Length} mesh(es) saved.");
+                    }
                 }
             }
 
