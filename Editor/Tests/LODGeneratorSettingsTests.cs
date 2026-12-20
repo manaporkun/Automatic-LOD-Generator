@@ -1,4 +1,5 @@
 using NUnit.Framework;
+using UnityEngine;
 
 namespace Plugins.AutoLODGenerator.Editor.Tests
 {
@@ -11,6 +12,16 @@ namespace Plugins.AutoLODGenerator.Editor.Tests
 
             Assert.GreaterOrEqual(settings.lodLevelCount, LODGeneratorSettings.MinLODLevels);
             Assert.LessOrEqual(settings.lodLevelCount, LODGeneratorSettings.MaxLODLevels);
+        }
+
+        [Test]
+        public void DefaultSettings_HasSafeFadeAndSourceDefaults()
+        {
+            var settings = new LODGeneratorSettings();
+
+            Assert.AreEqual(LODFadeMode.None, settings.fadeMode);
+            Assert.IsFalse(settings.animateCrossFading);
+            Assert.IsTrue(settings.deactivateSourceObject);
         }
 
         [Test]
@@ -49,6 +60,64 @@ namespace Plugins.AutoLODGenerator.Editor.Tests
             Assert.LessOrEqual(settings.lodLevelCount, LODGeneratorSettings.MaxLODLevels);
             Assert.AreEqual(1.0f, settings.qualityFactors[0],
                 "LOD0 should always be 1.0 after preset application");
+        }
+
+        [Test]
+        public void ApplyPreset_VR_EnablesCrossFadeAndAnimation()
+        {
+            var settings = new LODGeneratorSettings();
+            settings.ApplyPreset(LODPreset.VR);
+
+            Assert.AreEqual(LODFadeMode.CrossFade, settings.fadeMode);
+            Assert.IsTrue(settings.animateCrossFading);
+            Assert.IsTrue(settings.deactivateSourceObject);
+        }
+
+        [TestCase(LODPreset.Performance)]
+        [TestCase(LODPreset.Balanced)]
+        [TestCase(LODPreset.Quality)]
+        [TestCase(LODPreset.MobileLowEnd)]
+        [TestCase(LODPreset.MobileHighEnd)]
+        public void ApplyPreset_NonVR_DisablesCrossFade(LODPreset preset)
+        {
+            var settings = new LODGeneratorSettings();
+            settings.ApplyPreset(LODPreset.VR);
+            settings.ApplyPreset(preset);
+
+            Assert.AreEqual(LODFadeMode.None, settings.fadeMode);
+            Assert.IsFalse(settings.animateCrossFading);
+        }
+
+        [Test]
+        public void LegacyJson_WithoutNewFields_LoadsWithSafeDefaults()
+        {
+            const string legacyJson =
+                "{\"presetName\":\"LegacyPreset\",\"lodLevelCount\":3," +
+                "\"qualityFactors\":[1.0,0.5,0.2,0.1,0.05,0.02]," +
+                "\"screenTransitionHeights\":[0.6,0.3,0.1,0.05,0.02,0.01]," +
+                "\"includeCulledLevel\":true,\"culledTransitionHeight\":0.01}";
+
+            // Direct JsonUtility.FromJsonOverwrite on a fresh instance
+            var freshSettings = new LODGeneratorSettings();
+            JsonUtility.FromJsonOverwrite(legacyJson, freshSettings);
+
+            Assert.AreEqual("LegacyPreset", freshSettings.presetName);
+            Assert.AreEqual(3, freshSettings.lodLevelCount);
+            Assert.AreEqual(LODFadeMode.None, freshSettings.fadeMode);
+            Assert.IsFalse(freshSettings.animateCrossFading);
+            Assert.IsTrue(freshSettings.deactivateSourceObject);
+
+            // LoadFromJson on an instance that previously had VR/custom values
+            var dirtySettings = new LODGeneratorSettings();
+            dirtySettings.ApplyPreset(LODPreset.VR);
+            dirtySettings.deactivateSourceObject = false;
+            dirtySettings.LoadFromJson(legacyJson);
+
+            Assert.AreEqual("LegacyPreset", dirtySettings.presetName);
+            Assert.AreEqual(3, dirtySettings.lodLevelCount);
+            Assert.AreEqual(LODFadeMode.None, dirtySettings.fadeMode);
+            Assert.IsFalse(dirtySettings.animateCrossFading);
+            Assert.IsTrue(dirtySettings.deactivateSourceObject);
         }
 
         [TestCase(LODPreset.Performance)]

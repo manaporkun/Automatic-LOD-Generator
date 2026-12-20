@@ -41,9 +41,31 @@ namespace Plugins.AutoLODGenerator.Editor
 
         // Batch processing
         private bool _isProcessing;
+        private bool _cancelBatchRequested;
         private float _processingProgress;
         private string _processingStatus = "";
         private BatchProcessingResult _lastBatchResult;
+        private EditorApplication.CallbackFunction _activeBatchUpdateCallback;
+
+        // Scene View preview
+        private enum PreviewMode
+        {
+            None,
+            LODGroup,
+            Simplify
+        }
+
+        private PreviewMode _previewMode = PreviewMode.None;
+        private int _previewLODIndex = -1;
+        private bool _previewWireframe;
+        private bool _previewDirty;
+        private GameObject _previewTarget;
+        private readonly List<LODGeneratorCore.PreviewMeshEntry> _previewEntries = new List<LODGeneratorCore.PreviewMeshEntry>();
+        private int _previewActualVertices;
+        private int _previewActualTriangles;
+        private bool _isSceneGuiSubscribed;
+        private Material _wireframeMaterial;
+        private Material _fallbackPreviewMaterial;
 
         // Mesh saving options
         private bool _saveMeshesToAssets = true;
@@ -104,6 +126,9 @@ namespace Plugins.AutoLODGenerator.Editor
         private void OnDisable()
         {
             Selection.selectionChanged -= OnSelectionChanged;
+            DisablePreview();
+            DestroyPreviewMaterials();
+            CancelActiveBatchOnDisable();
         }
 
         private void OnSelectionChanged()
@@ -115,11 +140,21 @@ namespace Plugins.AutoLODGenerator.Editor
 
             if (selectedGameObjects.Count > 0)
             {
+                var previousPrimary = _selectedObjects.Count > 0 ? _selectedObjects[0] : null;
                 _selectedObjects = selectedGameObjects;
                 if (_selectedObjects.Count == 1)
                 {
                     _singleObject = _selectedObjects[0];
                 }
+
+                if (_previewTarget != null &&
+                    ((_previewMode == PreviewMode.LODGroup && _selectedObjects[0] != _previewTarget) ||
+                     (_previewMode == PreviewMode.Simplify && _singleObject != _previewTarget) ||
+                     previousPrimary != _selectedObjects[0]))
+                {
+                    DisablePreview();
+                }
+
                 Repaint();
             }
         }
@@ -240,7 +275,12 @@ namespace Plugins.AutoLODGenerator.Editor
         private void DrawTabs()
         {
             EditorGUILayout.Space(5);
-            _selectedTab = GUILayout.Toolbar(_selectedTab, _tabNames);
+            var newTab = GUILayout.Toolbar(_selectedTab, _tabNames);
+            if (newTab != _selectedTab)
+            {
+                _selectedTab = newTab;
+                DisablePreview();
+            }
         }
 
         #endregion
@@ -312,6 +352,7 @@ namespace Plugins.AutoLODGenerator.Editor
             {
                 _selectedObjects.Clear();
                 _selectedObjects.Add(newObject);
+                DisablePreview();
             }
 
             // Show selected objects count
@@ -364,6 +405,7 @@ namespace Plugins.AutoLODGenerator.Editor
                         }
                     }
 
+                    DisablePreview();
                     evt.Use();
                     break;
             }
@@ -379,6 +421,7 @@ namespace Plugins.AutoLODGenerator.Editor
             if (EditorGUI.EndChangeCheck())
             {
                 _settings.ApplyPreset(_selectedPreset);
+                MarkPreviewDirty();
             }
 
             EditorGUILayout.Space(5);
@@ -390,6 +433,14 @@ namespace Plugins.AutoLODGenerator.Editor
             if (EditorGUI.EndChangeCheck())
             {
                 _selectedPreset = LODPreset.Custom;
+                if (_previewMode == PreviewMode.LODGroup && _previewLODIndex >= _settings.lodLevelCount)
+                {
+                    DisablePreview();
+                }
+                else
+                {
+                    MarkPreviewDirty();
+                }
             }
 
             // Culled level toggle
@@ -424,6 +475,7 @@ namespace Plugins.AutoLODGenerator.Editor
                 if (EditorGUI.EndChangeCheck())
                 {
                     _selectedPreset = LODPreset.Custom;
+                    MarkPreviewDirty();
                 }
             }
 
@@ -453,6 +505,39 @@ namespace Plugins.AutoLODGenerator.Editor
             }
 
             EditorGUILayout.Space(10);
+            EditorGUILayout.LabelField("LOD Group Options", EditorStyles.boldLabel);
+
+            EditorGUI.BeginChangeCheck();
+            _settings.fadeMode = (LODFadeMode)EditorGUILayout.EnumPopup(
+                new GUIContent("Fade Mode", "Transition fade mode applied to the generated LODGroup"),
+                _settings.fadeMode);
+            if (EditorGUI.EndChangeCheck())
+            {
+                _selectedPreset = LODPreset.Custom;
+            }
+
+            using (new EditorGUI.DisabledScope(_settings.fadeMode == LODFadeMode.None))
+            {
+                EditorGUI.BeginChangeCheck();
+                _settings.animateCrossFading = EditorGUILayout.Toggle(
+                    new GUIContent("Animate Cross-fading", "Animate cross-fading transitions by time instead of distance"),
+                    _settings.animateCrossFading);
+                if (EditorGUI.EndChangeCheck())
+                {
+                    _selectedPreset = LODPreset.Custom;
+                }
+            }
+
+            EditorGUI.BeginChangeCheck();
+            _settings.deactivateSourceObject = EditorGUILayout.Toggle(
+                new GUIContent("Deactivate Source Object", "Deactivate the source object after generating the LODGroup (reversible with Undo)"),
+                _settings.deactivateSourceObject);
+            if (EditorGUI.EndChangeCheck())
+            {
+                _selectedPreset = LODPreset.Custom;
+            }
+
+            EditorGUILayout.Space(10);
             DrawSimplificationOptions();
         }
 
@@ -464,7 +549,11 @@ namespace Plugins.AutoLODGenerator.Editor
             _settings.enableSmartLink = EditorGUILayout.Toggle(
                 new GUIContent("Enable Smart Link", "Prevents holes in simplified meshes by linking close vertices"),
                 _settings.enableSmartLink);
-            if (EditorGUI.EndChangeCheck()) _selectedPreset = LODPreset.Custom;
+            if (EditorGUI.EndChangeCheck())
+            {
+                _selectedPreset = LODPreset.Custom;
+                MarkPreviewDirty();
+            }
 
             if (_settings.enableSmartLink)
             {
@@ -475,7 +564,11 @@ namespace Plugins.AutoLODGenerator.Editor
                     new GUIContent("Vertex Link Distance", "Max distance for vertex linking (increase for large meshes)"),
                     vertexLinkDistanceFloat, 0f, 0.001f);
                 _settings.vertexLinkDistance = vertexLinkDistanceFloat;
-                if (EditorGUI.EndChangeCheck()) _selectedPreset = LODPreset.Custom;
+                if (EditorGUI.EndChangeCheck())
+                {
+                    _selectedPreset = LODPreset.Custom;
+                    MarkPreviewDirty();
+                }
                 EditorGUI.indentLevel--;
             }
 
@@ -485,19 +578,31 @@ namespace Plugins.AutoLODGenerator.Editor
             _settings.preserveBorders = EditorGUILayout.Toggle(
                 new GUIContent("Preserve Borders", "Preserves mesh edge boundaries (good for architectural meshes)"),
                 _settings.preserveBorders);
-            if (EditorGUI.EndChangeCheck()) _selectedPreset = LODPreset.Custom;
+            if (EditorGUI.EndChangeCheck())
+            {
+                _selectedPreset = LODPreset.Custom;
+                MarkPreviewDirty();
+            }
 
             EditorGUI.BeginChangeCheck();
             _settings.preserveSeams = EditorGUILayout.Toggle(
                 new GUIContent("Preserve UV Seams", "Prevents UV stretching at texture seams"),
                 _settings.preserveSeams);
-            if (EditorGUI.EndChangeCheck()) _selectedPreset = LODPreset.Custom;
+            if (EditorGUI.EndChangeCheck())
+            {
+                _selectedPreset = LODPreset.Custom;
+                MarkPreviewDirty();
+            }
 
             EditorGUI.BeginChangeCheck();
             _settings.preserveFoldovers = EditorGUILayout.Toggle(
                 new GUIContent("Preserve UV Foldovers", "Prevents distortion on overlapping UVs"),
                 _settings.preserveFoldovers);
-            if (EditorGUI.EndChangeCheck()) _selectedPreset = LODPreset.Custom;
+            if (EditorGUI.EndChangeCheck())
+            {
+                _selectedPreset = LODPreset.Custom;
+                MarkPreviewDirty();
+            }
 
             EditorGUILayout.Space(5);
             EditorGUILayout.HelpBox(
@@ -554,23 +659,94 @@ namespace Plugins.AutoLODGenerator.Editor
             if (_selectedObjects.Count == 0) return;
 
             var targetObject = _selectedObjects[0];
+            if (_previewMode == PreviewMode.LODGroup && _previewTarget != targetObject)
+            {
+                DisablePreview();
+            }
+
             var stats = LODGeneratorCore.GetMeshStatistics(targetObject);
             if (stats.vertices < 0) return;
 
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
 
-            EditorGUILayout.LabelField("Estimated LOD Statistics:", EditorStyles.boldLabel);
+            // Scene View preview strip
+            var previewOptions = new string[_settings.lodLevelCount + 1];
+            previewOptions[0] = "Off";
+            for (var i = 0; i < _settings.lodLevelCount; i++)
+            {
+                previewOptions[i + 1] = $"LOD{i}";
+            }
+
+            var currentSelection = _previewMode == PreviewMode.LODGroup && _previewLODIndex >= 0 && _previewLODIndex < _settings.lodLevelCount
+                ? _previewLODIndex + 1
+                : 0;
+
+            EditorGUILayout.BeginHorizontal();
+            var newSelection = EditorGUILayout.Popup("Preview LOD", currentSelection, previewOptions);
+            if (newSelection != currentSelection)
+            {
+                if (newSelection == 0)
+                {
+                    DisablePreview();
+                }
+                else
+                {
+                    var lodIndex = newSelection - 1;
+                    EnableLODPreview(targetObject, lodIndex);
+                }
+            }
+            EditorGUILayout.EndHorizontal();
+
+            var isPreviewActive = _previewMode == PreviewMode.LODGroup && _previewEntries.Count > 0;
+
+            EditorGUILayout.BeginHorizontal();
+            EditorGUI.BeginChangeCheck();
+            _previewWireframe = EditorGUILayout.ToggleLeft("Wireframe", _previewWireframe, GUILayout.Width(85));
+            if (EditorGUI.EndChangeCheck() && isPreviewActive)
+            {
+                SceneView.RepaintAll();
+            }
+
+            using (new EditorGUI.DisabledScope(!isPreviewActive))
+            {
+                if (GUILayout.Button("Refresh Preview"))
+                {
+                    EnableLODPreview(targetObject, _previewLODIndex);
+                }
+            }
+            EditorGUILayout.EndHorizontal();
+
+            if (isPreviewActive && _previewDirty)
+            {
+                EditorGUILayout.HelpBox("Settings changed. Click 'Refresh Preview' to update the Scene View mesh.", MessageType.Info);
+            }
+
+            EditorGUILayout.Space(5);
+            EditorGUILayout.LabelField(isPreviewActive ? "LOD Statistics (Actual for Previewed LOD):" : "Estimated LOD Statistics:", EditorStyles.boldLabel);
 
             for (var i = 0; i < _settings.lodLevelCount; i++)
             {
-                var quality = _settings.GetQualityFactor(i);
-                var estimatedVerts = LODGeneratorCore.EstimateVertexCount(stats.vertices, quality);
-                var estimatedTris = LODGeneratorCore.EstimateVertexCount(stats.triangles, quality);
-                var reduction = (1f - quality) * 100f;
+                string label;
+                if (isPreviewActive && i == _previewLODIndex)
+                {
+                    var actualReduction = stats.triangles > 0
+                        ? (1f - ((float)_previewActualTriangles / stats.triangles)) * 100f
+                        : 0f;
+                    label = i == 0
+                        ? $"<b>LOD{i}: {_previewActualVertices:N0} verts, {_previewActualTriangles:N0} tris (Actual / Original)</b>"
+                        : $"<b>LOD{i}: {_previewActualVertices:N0} verts, {_previewActualTriangles:N0} tris ({actualReduction:F1}% reduction - Actual)</b>";
+                }
+                else
+                {
+                    var quality = _settings.GetQualityFactor(i);
+                    var estimatedVerts = LODGeneratorCore.EstimateVertexCount(stats.vertices, quality);
+                    var estimatedTris = LODGeneratorCore.EstimateVertexCount(stats.triangles, quality);
+                    var reduction = (1f - quality) * 100f;
 
-                var label = i == 0
-                    ? $"LOD{i}: {estimatedVerts:N0} verts, {estimatedTris:N0} tris (Original)"
-                    : $"LOD{i}: ~{estimatedVerts:N0} verts, ~{estimatedTris:N0} tris ({reduction:F0}% reduction)";
+                    label = i == 0
+                        ? $"LOD{i}: {estimatedVerts:N0} verts, {estimatedTris:N0} tris (Original)"
+                        : $"LOD{i}: ~{estimatedVerts:N0} verts, ~{estimatedTris:N0} tris ({reduction:F0}% reduction)";
+                }
 
                 EditorGUILayout.LabelField(label, _statisticsStyle);
             }
@@ -601,6 +777,7 @@ namespace Plugins.AutoLODGenerator.Editor
 
             if (_selectedObjects.Count == 1)
             {
+                DisablePreview();
                 _lastResult = LODGeneratorCore.GenerateLODGroup(
                     _selectedObjects[0],
                     _settings,
@@ -692,7 +869,15 @@ namespace Plugins.AutoLODGenerator.Editor
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
 
             // Object field
-            _singleObject = EditorGUILayout.ObjectField("Source Object", _singleObject, typeof(GameObject), true) as GameObject;
+            var newSingleObject = EditorGUILayout.ObjectField("Source Object", _singleObject, typeof(GameObject), true) as GameObject;
+            if (newSingleObject != _singleObject)
+            {
+                _singleObject = newSingleObject;
+                if (_previewMode == PreviewMode.Simplify)
+                {
+                    DisablePreview();
+                }
+            }
 
             string validationError = null;
             var isValid = _singleObject != null && LODGeneratorCore.ValidateForLODGeneration(_singleObject, out validationError);
@@ -722,6 +907,7 @@ namespace Plugins.AutoLODGenerator.Editor
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
             DrawSectionHeader("Quality Settings");
 
+            EditorGUI.BeginChangeCheck();
             _simplifyQuality = EditorGUILayout.Slider("Quality Factor", _simplifyQuality, 0.01f, 0.99f);
 
             // Quality presets
@@ -730,17 +916,78 @@ namespace Plugins.AutoLODGenerator.Editor
             if (GUILayout.Button("50%")) _simplifyQuality = 0.50f;
             if (GUILayout.Button("75%")) _simplifyQuality = 0.75f;
             EditorGUILayout.EndHorizontal();
+            if (EditorGUI.EndChangeCheck())
+            {
+                MarkPreviewDirty();
+            }
 
-            // Preview
+            // Scene View preview strip
             if (isValid)
             {
-                var stats = LODGeneratorCore.GetMeshStatistics(_singleObject);
-                var estimatedVerts = LODGeneratorCore.EstimateVertexCount(stats.vertices, _simplifyQuality);
-                var estimatedTris = LODGeneratorCore.EstimateVertexCount(stats.triangles, _simplifyQuality);
-                var reduction = (1f - _simplifyQuality) * 100f;
+                if (_previewMode == PreviewMode.Simplify && _previewTarget != _singleObject)
+                {
+                    DisablePreview();
+                }
 
                 EditorGUILayout.Space(5);
-                EditorGUILayout.LabelField($"Estimated result: ~{estimatedVerts:N0} verts, ~{estimatedTris:N0} tris ({reduction:F0}% reduction)");
+                var isSimplifyPreviewActive = _previewMode == PreviewMode.Simplify && _previewEntries.Count > 0;
+                var previewSelection = isSimplifyPreviewActive ? 1 : 0;
+
+                var newSelection = EditorGUILayout.Popup("Scene Preview", previewSelection, new[] { "Off", "Simplified" });
+                if (newSelection != previewSelection)
+                {
+                    if (newSelection == 0)
+                    {
+                        DisablePreview();
+                    }
+                    else
+                    {
+                        EnableSimplifyPreview(_singleObject, _simplifyQuality);
+                    }
+                    isSimplifyPreviewActive = _previewMode == PreviewMode.Simplify && _previewEntries.Count > 0;
+                }
+
+                EditorGUILayout.BeginHorizontal();
+                EditorGUI.BeginChangeCheck();
+                _previewWireframe = EditorGUILayout.ToggleLeft("Wireframe", _previewWireframe, GUILayout.Width(85));
+                if (EditorGUI.EndChangeCheck() && isSimplifyPreviewActive)
+                {
+                    SceneView.RepaintAll();
+                }
+
+                using (new EditorGUI.DisabledScope(!isSimplifyPreviewActive))
+                {
+                    if (GUILayout.Button("Refresh Preview"))
+                    {
+                        EnableSimplifyPreview(_singleObject, _simplifyQuality);
+                    }
+                }
+                EditorGUILayout.EndHorizontal();
+
+                if (isSimplifyPreviewActive && _previewDirty)
+                {
+                    EditorGUILayout.HelpBox("Settings changed. Click 'Refresh Preview' to update the Scene View mesh.", MessageType.Info);
+                }
+
+                var stats = LODGeneratorCore.GetMeshStatistics(_singleObject);
+                EditorGUILayout.Space(5);
+                if (isSimplifyPreviewActive)
+                {
+                    var actualReduction = stats.triangles > 0
+                        ? (1f - ((float)_previewActualTriangles / stats.triangles)) * 100f
+                        : 0f;
+                    EditorGUILayout.LabelField(
+                        $"<b>Actual preview: {_previewActualVertices:N0} verts, {_previewActualTriangles:N0} tris ({actualReduction:F1}% reduction)</b>",
+                        _statisticsStyle);
+                }
+                else
+                {
+                    var estimatedVerts = LODGeneratorCore.EstimateVertexCount(stats.vertices, _simplifyQuality);
+                    var estimatedTris = LODGeneratorCore.EstimateVertexCount(stats.triangles, _simplifyQuality);
+                    var reduction = (1f - _simplifyQuality) * 100f;
+
+                    EditorGUILayout.LabelField($"Estimated result: ~{estimatedVerts:N0} verts, ~{estimatedTris:N0} tris ({reduction:F0}% reduction)");
+                }
             }
 
             EditorGUILayout.EndVertical();
@@ -768,6 +1015,7 @@ namespace Plugins.AutoLODGenerator.Editor
 
             if (GUILayout.Button("Simplify Mesh", GUILayout.Height(30)))
             {
+                DisablePreview();
                 var result = LODGeneratorCore.GenerateSimplifiedMesh(
                     _singleObject,
                     _simplifyQuality,
@@ -915,13 +1163,24 @@ namespace Plugins.AutoLODGenerator.Editor
 
             EditorGUILayout.Space(10);
 
-            // Progress bar
+            // Progress bar and Cancel button
             if (_isProcessing)
             {
+                EditorGUILayout.BeginHorizontal();
                 EditorGUI.ProgressBar(
-                    EditorGUILayout.GetControlRect(GUILayout.Height(20)),
+                    EditorGUILayout.GetControlRect(GUILayout.Height(20), GUILayout.ExpandWidth(true)),
                     _processingProgress,
                     _processingStatus);
+
+                using (new EditorGUI.DisabledScope(_cancelBatchRequested))
+                {
+                    if (GUILayout.Button(_cancelBatchRequested ? "Cancelling..." : "Cancel", GUILayout.Width(80), GUILayout.Height(20)))
+                    {
+                        _cancelBatchRequested = true;
+                        _processingStatus = "Cancelling...";
+                    }
+                }
+                EditorGUILayout.EndHorizontal();
             }
 
             // Process button
@@ -948,6 +1207,7 @@ namespace Plugins.AutoLODGenerator.Editor
         private void ProcessBatch()
         {
             _isProcessing = true;
+            _cancelBatchRequested = false;
             _processingProgress = 0f;
             _processingStatus = "Starting...";
 
@@ -961,9 +1221,14 @@ namespace Plugins.AutoLODGenerator.Editor
 
             void ProcessNext()
             {
-                if (index >= objects.Length)
+                if (_cancelBatchRequested || index >= objects.Length)
                 {
-                    EditorApplication.update -= ProcessNext;
+                    var wasCancelled = _cancelBatchRequested && index < objects.Length;
+                    if (_activeBatchUpdateCallback != null)
+                    {
+                        EditorApplication.update -= _activeBatchUpdateCallback;
+                        _activeBatchUpdateCallback = null;
+                    }
                     stopwatch.Stop();
 
                     _lastBatchResult = new BatchProcessingResult
@@ -972,14 +1237,23 @@ namespace Plugins.AutoLODGenerator.Editor
                         SuccessCount = successCount,
                         FailureCount = failureCount,
                         Results = results.ToArray(),
-                        ProcessingTimeSeconds = (float)stopwatch.Elapsed.TotalSeconds
+                        ProcessingTimeSeconds = (float)stopwatch.Elapsed.TotalSeconds,
+                        WasCancelled = wasCancelled
                     };
 
                     _isProcessing = false;
-                    _processingProgress = 1f;
-                    _processingStatus = "Complete!";
+                    _cancelBatchRequested = false;
+                    _processingProgress = wasCancelled
+                        ? (objects.Length > 0 ? (float)index / objects.Length : 0f)
+                        : 1f;
+                    _processingStatus = wasCancelled ? "Cancelled" : "Complete!";
 
-                    if (_lastBatchResult.AllSucceeded)
+                    if (wasCancelled)
+                    {
+                        var remaining = objects.Length - index;
+                        Debug.LogWarning($"[Auto LOD] Batch processing cancelled after {index}/{objects.Length} objects ({successCount} succeeded, {failureCount} failed, {remaining} remaining)");
+                    }
+                    else if (_lastBatchResult.AllSucceeded)
                     {
                         Debug.Log($"[Auto LOD] Batch processing complete: {successCount} objects processed in {_lastBatchResult.ProcessingTimeSeconds:F2}s");
                     }
@@ -993,8 +1267,9 @@ namespace Plugins.AutoLODGenerator.Editor
                 }
 
                 var obj = objects[index];
+                var objName = obj != null ? obj.name : "null";
                 _processingProgress = (float)index / objects.Length;
-                _processingStatus = $"Processing {obj.name}... ({index + 1}/{objects.Length})";
+                _processingStatus = $"Processing {objName}... ({index + 1}/{objects.Length})";
 
                 var result = LODGeneratorCore.GenerateLODGroup(obj, settings, _saveMeshesToAssets, _meshSavePath);
                 results.Add(result);
@@ -1008,7 +1283,20 @@ namespace Plugins.AutoLODGenerator.Editor
                 Repaint();
             }
 
-            EditorApplication.update += ProcessNext;
+            _activeBatchUpdateCallback = ProcessNext;
+            EditorApplication.update += _activeBatchUpdateCallback;
+        }
+
+        private void CancelActiveBatchOnDisable()
+        {
+            if (_activeBatchUpdateCallback != null)
+            {
+                EditorApplication.update -= _activeBatchUpdateCallback;
+                _activeBatchUpdateCallback = null;
+            }
+
+            _isProcessing = false;
+            _cancelBatchRequested = false;
         }
 
         private void DrawBatchResults()
@@ -1016,11 +1304,23 @@ namespace Plugins.AutoLODGenerator.Editor
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
             DrawSectionHeader("Batch Results");
 
-            var msgType = _lastBatchResult.AllSucceeded ? MessageType.Info : MessageType.Warning;
-            EditorGUILayout.HelpBox(
-                $"Processed {_lastBatchResult.TotalObjects} objects in {_lastBatchResult.ProcessingTimeSeconds:F2}s\n" +
-                $"Success: {_lastBatchResult.SuccessCount} | Failed: {_lastBatchResult.FailureCount}",
-                msgType);
+            if (_lastBatchResult.WasCancelled)
+            {
+                var processedCount = _lastBatchResult.SuccessCount + _lastBatchResult.FailureCount;
+                var remainingCount = Mathf.Max(0, _lastBatchResult.TotalObjects - processedCount);
+                EditorGUILayout.HelpBox(
+                    $"Batch processing cancelled after {processedCount}/{_lastBatchResult.TotalObjects} objects in {_lastBatchResult.ProcessingTimeSeconds:F2}s\n" +
+                    $"Success: {_lastBatchResult.SuccessCount} | Failed: {_lastBatchResult.FailureCount} | Remaining: {remainingCount}",
+                    MessageType.Warning);
+            }
+            else
+            {
+                var msgType = _lastBatchResult.AllSucceeded ? MessageType.Info : MessageType.Warning;
+                EditorGUILayout.HelpBox(
+                    $"Processed {_lastBatchResult.TotalObjects} objects in {_lastBatchResult.ProcessingTimeSeconds:F2}s\n" +
+                    $"Success: {_lastBatchResult.SuccessCount} | Failed: {_lastBatchResult.FailureCount}",
+                    msgType);
+            }
 
             // Show failures
             var failures = _lastBatchResult.Results.Where(r => !r.Success).ToList();
@@ -1248,6 +1548,216 @@ namespace Plugins.AutoLODGenerator.Editor
 
             EditorGUILayout.EndVertical();
             EditorGUILayout.EndScrollView();
+        }
+
+        #endregion
+
+        #region Scene View Preview
+
+        private void EnableLODPreview(GameObject targetObject, int lodIndex)
+        {
+            if (targetObject == null || lodIndex < 0 || lodIndex >= _settings.lodLevelCount)
+            {
+                DisablePreview();
+                return;
+            }
+
+            var quality = _settings.GetQualityFactor(lodIndex);
+            BuildPreviewCache(targetObject, quality, PreviewMode.LODGroup, lodIndex);
+        }
+
+        private void EnableSimplifyPreview(GameObject targetObject, float quality)
+        {
+            if (targetObject == null)
+            {
+                DisablePreview();
+                return;
+            }
+
+            BuildPreviewCache(targetObject, quality, PreviewMode.Simplify, -1);
+        }
+
+        private void BuildPreviewCache(GameObject targetObject, float quality, PreviewMode mode, int lodIndex)
+        {
+            LODGeneratorCore.DestroyPreviewMeshes(_previewEntries);
+
+            try
+            {
+                var builtEntries = LODGeneratorCore.BuildPreviewMeshes(targetObject, quality, _settings);
+                if (builtEntries.Count == 0)
+                {
+                    DisablePreview();
+                    return;
+                }
+
+                _previewEntries.AddRange(builtEntries);
+                var (vertices, triangles) = LODGeneratorCore.GetPreviewMeshStatistics(_previewEntries);
+                _previewActualVertices = vertices;
+                _previewActualTriangles = triangles;
+                _previewTarget = targetObject;
+                _previewMode = mode;
+                _previewLODIndex = lodIndex;
+                _previewDirty = false;
+
+                SubscribeSceneGui();
+                SceneView.RepaintAll();
+            }
+            catch (System.Exception ex)
+            {
+                Debug.LogError($"[Auto LOD] Failed to build Scene View preview: {ex.Message}");
+                DisablePreview();
+            }
+        }
+
+        private void MarkPreviewDirty()
+        {
+            if (_previewMode != PreviewMode.None)
+            {
+                _previewDirty = true;
+            }
+        }
+
+        private void DisablePreview()
+        {
+            LODGeneratorCore.DestroyPreviewMeshes(_previewEntries);
+            _previewMode = PreviewMode.None;
+            _previewLODIndex = -1;
+            _previewTarget = null;
+            _previewActualVertices = 0;
+            _previewActualTriangles = 0;
+            _previewDirty = false;
+
+            UnsubscribeSceneGui();
+            SceneView.RepaintAll();
+        }
+
+        private void SubscribeSceneGui()
+        {
+            if (_isSceneGuiSubscribed) return;
+            SceneView.duringSceneGui += OnSceneGUI;
+            _isSceneGuiSubscribed = true;
+        }
+
+        private void UnsubscribeSceneGui()
+        {
+            if (!_isSceneGuiSubscribed) return;
+            SceneView.duringSceneGui -= OnSceneGUI;
+            _isSceneGuiSubscribed = false;
+        }
+
+        private void OnSceneGUI(SceneView sceneView)
+        {
+            if (_previewMode == PreviewMode.None)
+                return;
+
+            if (_previewTarget == null)
+            {
+                DisablePreview();
+                return;
+            }
+
+            var evt = Event.current;
+            if (evt == null || evt.type != EventType.Repaint)
+                return;
+
+            for (var i = 0; i < _previewEntries.Count; i++)
+            {
+                var entry = _previewEntries[i];
+                if (entry == null || entry.Transform == null || entry.Mesh == null)
+                    continue;
+
+                var matrix = entry.Transform.localToWorldMatrix;
+                var subMeshCount = Mathf.Max(1, entry.Mesh.subMeshCount);
+
+                if (_previewWireframe)
+                {
+                    var wireMat = GetWireframeMaterial();
+                    if (wireMat != null)
+                    {
+                        var previousWireframe = GL.wireframe;
+                        try
+                        {
+                            GL.wireframe = true;
+                            wireMat.SetPass(0);
+                            for (var subMesh = 0; subMesh < subMeshCount; subMesh++)
+                            {
+                                Graphics.DrawMeshNow(entry.Mesh, matrix, subMesh);
+                            }
+                        }
+                        finally
+                        {
+                            GL.wireframe = previousWireframe;
+                        }
+                    }
+                }
+                else
+                {
+                    var fallbackMat = GetFallbackPreviewMaterial();
+                    for (var subMesh = 0; subMesh < subMeshCount; subMesh++)
+                    {
+                        var mat = entry.Materials != null && subMesh < entry.Materials.Length && entry.Materials[subMesh] != null
+                            ? entry.Materials[subMesh]
+                            : fallbackMat;
+
+                        if (mat != null)
+                        {
+                            Graphics.DrawMesh(entry.Mesh, matrix, mat, entry.Layer, sceneView.camera, subMesh);
+                        }
+                    }
+                }
+            }
+        }
+
+        private Material GetWireframeMaterial()
+        {
+            if (_wireframeMaterial != null)
+                return _wireframeMaterial;
+
+            var shader = Shader.Find("Hidden/Internal-Colored");
+            if (shader == null)
+                return null;
+
+            _wireframeMaterial = new Material(shader)
+            {
+                hideFlags = HideFlags.HideAndDontSave
+            };
+            _wireframeMaterial.SetColor("_Color", new Color(0.2f, 0.9f, 1f, 0.95f));
+            _wireframeMaterial.SetInt("_ZWrite", 0);
+            return _wireframeMaterial;
+        }
+
+        private Material GetFallbackPreviewMaterial()
+        {
+            if (_fallbackPreviewMaterial != null)
+                return _fallbackPreviewMaterial;
+
+            var shader = Shader.Find("Universal Render Pipeline/Lit")
+                ?? Shader.Find("HDRP/Lit")
+                ?? Shader.Find("Standard")
+                ?? Shader.Find("Hidden/Internal-Colored");
+            if (shader == null)
+                return null;
+
+            _fallbackPreviewMaterial = new Material(shader)
+            {
+                hideFlags = HideFlags.HideAndDontSave
+            };
+            return _fallbackPreviewMaterial;
+        }
+
+        private void DestroyPreviewMaterials()
+        {
+            if (_wireframeMaterial != null)
+            {
+                DestroyImmediate(_wireframeMaterial);
+                _wireframeMaterial = null;
+            }
+
+            if (_fallbackPreviewMaterial != null)
+            {
+                DestroyImmediate(_fallbackPreviewMaterial);
+                _fallbackPreviewMaterial = null;
+            }
         }
 
         #endregion

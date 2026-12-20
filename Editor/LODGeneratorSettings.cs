@@ -44,6 +44,24 @@ namespace Plugins.AutoLODGenerator.Editor
         /// </summary>
         public float culledTransitionHeight = 0.01f;
 
+        /// <summary>
+        /// Fade mode applied to generated LODGroup components.
+        /// </summary>
+        [Tooltip("LOD transition fade mode applied to generated LODGroup components")]
+        public LODFadeMode fadeMode = LODFadeMode.None;
+
+        /// <summary>
+        /// Whether cross-fading transitions are animated by time rather than distance.
+        /// </summary>
+        [Tooltip("Animate cross-fading transitions (only used when Fade Mode is not None)")]
+        public bool animateCrossFading = false;
+
+        /// <summary>
+        /// Whether to deactivate the source GameObject after generating a LODGroup.
+        /// </summary>
+        [Tooltip("Deactivate the source object after generating the LOD group to avoid overlapping meshes")]
+        public bool deactivateSourceObject = true;
+
         #region Simplification Options
 
         /// <summary>
@@ -118,6 +136,8 @@ namespace Plugins.AutoLODGenerator.Editor
                     screenTransitionHeights = new[] { 0.5f, 0.2f, 0.05f, 0.02f, 0.01f, 0.005f };
                     includeCulledLevel = true;
                     culledTransitionHeight = 0.01f;
+                    fadeMode = LODFadeMode.None;
+                    animateCrossFading = false;
                     // Performance: minimal preservation for maximum simplification
                     enableSmartLink = true;
                     preserveBorders = false;
@@ -132,6 +152,8 @@ namespace Plugins.AutoLODGenerator.Editor
                     screenTransitionHeights = new[] { 0.5f, 0.3f, 0.15f, 0.05f, 0.02f, 0.01f };
                     includeCulledLevel = true;
                     culledTransitionHeight = 0.01f;
+                    fadeMode = LODFadeMode.None;
+                    animateCrossFading = false;
                     // Balanced: smart linking enabled, moderate preservation
                     enableSmartLink = true;
                     preserveBorders = false;
@@ -146,6 +168,8 @@ namespace Plugins.AutoLODGenerator.Editor
                     screenTransitionHeights = new[] { 0.6f, 0.4f, 0.25f, 0.12f, 0.05f, 0.02f };
                     includeCulledLevel = true;
                     culledTransitionHeight = 0.005f;
+                    fadeMode = LODFadeMode.None;
+                    animateCrossFading = false;
                     // Quality: preserve more for better visual fidelity
                     enableSmartLink = true;
                     preserveBorders = true;
@@ -160,6 +184,8 @@ namespace Plugins.AutoLODGenerator.Editor
                     screenTransitionHeights = new[] { 0.4f, 0.1f, 0.05f, 0.02f, 0.01f, 0.005f };
                     includeCulledLevel = true;
                     culledTransitionHeight = 0.02f;
+                    fadeMode = LODFadeMode.None;
+                    animateCrossFading = false;
                     // Mobile Low: aggressive simplification
                     enableSmartLink = true;
                     preserveBorders = false;
@@ -174,6 +200,8 @@ namespace Plugins.AutoLODGenerator.Editor
                     screenTransitionHeights = new[] { 0.5f, 0.25f, 0.08f, 0.03f, 0.01f, 0.005f };
                     includeCulledLevel = true;
                     culledTransitionHeight = 0.015f;
+                    fadeMode = LODFadeMode.None;
+                    animateCrossFading = false;
                     // Mobile High: balanced for modern mobile
                     enableSmartLink = true;
                     preserveBorders = false;
@@ -188,6 +216,8 @@ namespace Plugins.AutoLODGenerator.Editor
                     screenTransitionHeights = new[] { 0.7f, 0.5f, 0.3f, 0.15f, 0.08f, 0.03f };
                     includeCulledLevel = false;
                     culledTransitionHeight = 0.01f;
+                    fadeMode = LODFadeMode.CrossFade;
+                    animateCrossFading = true;
                     // VR: preserve borders to avoid artifacts at edges
                     enableSmartLink = true;
                     preserveBorders = true;
@@ -356,7 +386,7 @@ namespace Plugins.AutoLODGenerator.Editor
                     {
                         // Migrate from legacy to new location
                         json = File.ReadAllText(legacyPath);
-                        JsonUtility.FromJsonOverwrite(json, this);
+                        LoadFromJson(json);
                         
                         // Save to new location
                         SaveAsPreset(name);
@@ -370,7 +400,7 @@ namespace Plugins.AutoLODGenerator.Editor
                 }
 
                 json = File.ReadAllText(filePath);
-                JsonUtility.FromJsonOverwrite(json, this);
+                LoadFromJson(json);
 
                 Debug.Log($"[Auto LOD] Preset '{name}' loaded successfully.");
                 return true;
@@ -478,6 +508,19 @@ namespace Plugins.AutoLODGenerator.Editor
         }
 
         /// <summary>
+        /// Populates this settings instance from a JSON string, resetting newer optional fields
+        /// to safe defaults so legacy preset files without those keys load cleanly.
+        /// </summary>
+        /// <param name="json">JSON representation of settings.</param>
+        public void LoadFromJson(string json)
+        {
+            fadeMode = LODFadeMode.None;
+            animateCrossFading = false;
+            deactivateSourceObject = true;
+            JsonUtility.FromJsonOverwrite(json, this);
+        }
+
+        /// <summary>
         /// Creates a deep copy of this settings object.
         /// </summary>
         /// <returns>A new LODGeneratorSettings instance with the same values.</returns>
@@ -485,7 +528,7 @@ namespace Plugins.AutoLODGenerator.Editor
         {
             var json = JsonUtility.ToJson(this);
             var clone = new LODGeneratorSettings();
-            JsonUtility.FromJsonOverwrite(json, clone);
+            clone.LoadFromJson(json);
             return clone;
         }
 
@@ -575,8 +618,9 @@ namespace Plugins.AutoLODGenerator.Editor
         public int FailureCount { get; set; }
         public LODGenerationResult[] Results { get; set; }
         public float ProcessingTimeSeconds { get; set; }
+        public bool WasCancelled { get; set; }
 
-        public bool AllSucceeded => FailureCount == 0;
+        public bool AllSucceeded => !WasCancelled && FailureCount == 0;
     }
 
     /// <summary>
