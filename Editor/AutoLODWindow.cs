@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
@@ -44,6 +45,8 @@ namespace Plugins.AutoLODGenerator.Editor
         private float _processingProgress;
         private string _processingStatus = "";
         private BatchProcessingResult _lastBatchResult;
+        private EditorApplication.CallbackFunction _batchUpdateCallback;
+        private IDisposable _deferredAssetSaveScope;
 
         // Mesh saving options
         private bool _saveMeshesToAssets = true;
@@ -103,7 +106,25 @@ namespace Plugins.AutoLODGenerator.Editor
 
         private void OnDisable()
         {
+            CleanupBatchProcessing();
             Selection.selectionChanged -= OnSelectionChanged;
+        }
+
+        private void CleanupBatchProcessing()
+        {
+            if (_batchUpdateCallback != null)
+            {
+                EditorApplication.update -= _batchUpdateCallback;
+                _batchUpdateCallback = null;
+            }
+
+            if (_deferredAssetSaveScope != null)
+            {
+                _deferredAssetSaveScope.Dispose();
+                _deferredAssetSaveScope = null;
+            }
+
+            _isProcessing = false;
         }
 
         private void OnSelectionChanged()
@@ -947,68 +968,87 @@ namespace Plugins.AutoLODGenerator.Editor
 
         private void ProcessBatch()
         {
+            CleanupBatchProcessing();
+
             _isProcessing = true;
             _processingProgress = 0f;
             _processingStatus = "Starting...";
 
             var objects = _selectedObjects.ToArray();
             var settings = _settings.Clone();
+            var saveMeshesToAssets = _saveMeshesToAssets;
+            var meshSavePath = _meshSavePath;
             var results = new List<LODGenerationResult>();
             var index = 0;
             var successCount = 0;
             var failureCount = 0;
             var stopwatch = System.Diagnostics.Stopwatch.StartNew();
 
-            void ProcessNext()
+            if (saveMeshesToAssets && objects.Length > 0)
             {
-                if (index >= objects.Length)
-                {
-                    EditorApplication.update -= ProcessNext;
-                    stopwatch.Stop();
-
-                    _lastBatchResult = new BatchProcessingResult
-                    {
-                        TotalObjects = objects.Length,
-                        SuccessCount = successCount,
-                        FailureCount = failureCount,
-                        Results = results.ToArray(),
-                        ProcessingTimeSeconds = (float)stopwatch.Elapsed.TotalSeconds
-                    };
-
-                    _isProcessing = false;
-                    _processingProgress = 1f;
-                    _processingStatus = "Complete!";
-
-                    if (_lastBatchResult.AllSucceeded)
-                    {
-                        Debug.Log($"[Auto LOD] Batch processing complete: {successCount} objects processed in {_lastBatchResult.ProcessingTimeSeconds:F2}s");
-                    }
-                    else
-                    {
-                        Debug.LogWarning($"[Auto LOD] Batch processing complete with errors: {successCount} succeeded, {failureCount} failed");
-                    }
-
-                    Repaint();
-                    return;
-                }
-
-                var obj = objects[index];
-                _processingProgress = (float)index / objects.Length;
-                _processingStatus = $"Processing {obj.name}... ({index + 1}/{objects.Length})";
-
-                var result = LODGeneratorCore.GenerateLODGroup(obj, settings, _saveMeshesToAssets, _meshSavePath);
-                results.Add(result);
-
-                if (result.Success)
-                    successCount++;
-                else
-                    failureCount++;
-
-                index++;
-                Repaint();
+                _deferredAssetSaveScope = LODGeneratorCore.BeginDeferredAssetSaveScope();
             }
 
-            EditorApplication.update += ProcessNext;
+            void ProcessNext()
+            {
+                try
+                {
+                    if (index >= objects.Length)
+                    {
+                        CleanupBatchProcessing();
+                        stopwatch.Stop();
+
+                        _lastBatchResult = new BatchProcessingResult
+                        {
+                            TotalObjects = objects.Length,
+                            SuccessCount = successCount,
+                            FailureCount = failureCount,
+                            Results = results.ToArray(),
+                            ProcessingTimeSeconds = (float)stopwatch.Elapsed.TotalSeconds
+                        };
+
+                        _processingProgress = 1f;
+                        _processingStatus = "Complete!";
+
+                        if (_lastBatchResult.AllSucceeded)
+                        {
+                            Debug.Log($"[Auto LOD] Batch processing complete: {successCount} objects processed in {_lastBatchResult.ProcessingTimeSeconds:F2}s");
+                        }
+                        else
+                        {
+                            Debug.LogWarning($"[Auto LOD] Batch processing complete with errors: {successCount} succeeded, {failureCount} failed");
+                        }
+
+                        Repaint();
+                        return;
+                    }
+
+                    var obj = objects[index];
+                    _processingProgress = (float)index / objects.Length;
+                    _processingStatus = $"Processing {obj.name}... ({index + 1}/{objects.Length})";
+
+                    var result = LODGeneratorCore.GenerateLODGroup(obj, settings, saveMeshesToAssets, meshSavePath);
+                    results.Add(result);
+
+                    if (result.Success)
+                        successCount++;
+                    else
+                        failureCount++;
+
+                    index++;
+                    Repaint();
+                }
+                catch (Exception ex)
+                {
+                    CleanupBatchProcessing();
+                    stopwatch.Stop();
+                    Debug.LogException(ex);
+                    Repaint();
+                }
+            }
+
+            _batchUpdateCallback = ProcessNext;
+            EditorApplication.update += _batchUpdateCallback;
         }
 
         private void DrawBatchResults()

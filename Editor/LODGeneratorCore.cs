@@ -2,11 +2,14 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.CompilerServices;
 using UnityEngine;
 using UnityEditor;
 using UnityMeshSimplifier;
 using Debug = UnityEngine.Debug;
 using Object = UnityEngine.Object;
+
+[assembly: InternalsVisibleTo("Plugins.AutoLODGenerator.Editor.Tests")]
 
 namespace Plugins.AutoLODGenerator.Editor
 {
@@ -17,6 +20,142 @@ namespace Plugins.AutoLODGenerator.Editor
     public static class LODGeneratorCore
     {
         private const string DefaultMeshSaveFolder = "Assets/GeneratedLODs";
+
+        private static int _assetEditingDepth;
+        private static int _deferredSaveDepth;
+        private static bool _hasPendingAssetSaves;
+
+        internal static int AssetEditingDepth => _assetEditingDepth;
+        internal static int DeferredSaveDepth => _deferredSaveDepth;
+        internal static bool HasPendingAssetSaves => _hasPendingAssetSaves;
+
+        private static bool IsAssetSaveDeferred => _assetEditingDepth > 0 || _deferredSaveDepth > 0;
+
+        /// <summary>
+        /// Begins a ref-counted batch scope that wraps asset creation in
+        /// <see cref="AssetDatabase.StartAssetEditing"/> / <see cref="AssetDatabase.StopAssetEditing"/>
+        /// and defers <see cref="AssetDatabase.SaveAssets"/> until the outermost scope exits.
+        /// </summary>
+        internal static IDisposable BeginAssetBatchScope()
+        {
+            return new AssetBatchScope();
+        }
+
+        /// <summary>
+        /// Begins a ref-counted deferred save scope that postpones
+        /// <see cref="AssetDatabase.SaveAssets"/> across multiple asset editing scopes
+        /// (such as multi-frame editor updates) without holding
+        /// <see cref="AssetDatabase.StartAssetEditing"/> open across frames.
+        /// </summary>
+        internal static IDisposable BeginDeferredAssetSaveScope()
+        {
+            return new DeferredAssetSaveScope();
+        }
+
+        private static void EnterAssetBatchScope()
+        {
+            if (_assetEditingDepth == 0)
+            {
+                AssetDatabase.StartAssetEditing();
+            }
+
+            _assetEditingDepth++;
+        }
+
+        private static void ExitAssetBatchScope()
+        {
+            if (_assetEditingDepth <= 0)
+            {
+                return;
+            }
+
+            _assetEditingDepth--;
+            if (_assetEditingDepth > 0)
+            {
+                return;
+            }
+
+            try
+            {
+                AssetDatabase.StopAssetEditing();
+            }
+            finally
+            {
+                FlushPendingAssetSavesIfReady();
+            }
+        }
+
+        private static void EnterDeferredAssetSaveScope()
+        {
+            _deferredSaveDepth++;
+        }
+
+        private static void ExitDeferredAssetSaveScope()
+        {
+            if (_deferredSaveDepth <= 0)
+            {
+                return;
+            }
+
+            _deferredSaveDepth--;
+            if (_deferredSaveDepth == 0)
+            {
+                FlushPendingAssetSavesIfReady();
+            }
+        }
+
+        private static void FlushPendingAssetSavesIfReady()
+        {
+            if (!_hasPendingAssetSaves || _assetEditingDepth > 0 || _deferredSaveDepth > 0)
+            {
+                return;
+            }
+
+            _hasPendingAssetSaves = false;
+            AssetDatabase.SaveAssets();
+        }
+
+        private sealed class AssetBatchScope : IDisposable
+        {
+            private bool _disposed;
+
+            public AssetBatchScope()
+            {
+                EnterAssetBatchScope();
+            }
+
+            public void Dispose()
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                ExitAssetBatchScope();
+            }
+        }
+
+        private sealed class DeferredAssetSaveScope : IDisposable
+        {
+            private bool _disposed;
+
+            public DeferredAssetSaveScope()
+            {
+                EnterDeferredAssetSaveScope();
+            }
+
+            public void Dispose()
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                ExitDeferredAssetSaveScope();
+            }
+        }
 
         #region LOD Group Generation
 
@@ -92,18 +231,6 @@ namespace Plugins.AutoLODGenerator.Editor
                 result.LODTriangleCounts = new int[settings.lodLevelCount];
                 result.GeneratedMeshes = new Mesh[settings.lodLevelCount];
 
-                // Setup mesh save path if needed
-                if (saveMeshesToAssets)
-                {
-                    if (string.IsNullOrEmpty(meshSavePath))
-                    {
-                        meshSavePath = DefaultMeshSaveFolder;
-                    }
-                    meshSavePath = GetObjectMeshSaveFolder(meshSavePath, sourceObject.name);
-                    EnsureDirectoryExists(meshSavePath);
-                    result.SavedMeshPaths = new string[settings.lodLevelCount];
-                }
-
                 // Create parent LOD group object
                 var lodGroupObject = new GameObject($"{sourceObject.name}_LODGroup")
                 {
@@ -124,73 +251,78 @@ namespace Plugins.AutoLODGenerator.Editor
 
                 var simplificationOptions = settings.CreateSimplificationOptions();
 
-                // Generate each LOD level
-                for (var i = 0; i < settings.lodLevelCount; i++)
+                using (saveMeshesToAssets ? BeginAssetBatchScope() : null)
                 {
-                    var quality = settings.GetQualityFactor(i);
-                    var screenHeight = settings.GetScreenTransitionHeight(i);
-
-                    Mesh lodMesh;
-                    if (i == 0)
+                    // Setup mesh save path if needed
+                    if (saveMeshesToAssets)
                     {
-                        // LOD0 uses original mesh
-                        lodMesh = originalMesh;
-                    }
-                    else
-                    {
-                        // Simplify mesh for this LOD level
-                        lodMesh = SimplifyMesh(originalMesh, quality, simplificationOptions);
-                        lodMesh.name = $"{originalMesh.name}_LOD{i}";
-                    }
-
-                    result.LODVertexCounts[i] = lodMesh.vertexCount;
-                    result.LODTriangleCounts[i] = GetTriangleCount(lodMesh);
-
-                    // Save mesh to assets if requested
-                    if (saveMeshesToAssets && i > 0)
-                    {
-                        var savedPath = SaveMeshAsset(lodMesh, meshSavePath, $"{sourceObject.name}_LOD{i}");
-                        result.SavedMeshPaths[i] = savedPath;
-
-                        // Reload the saved mesh
-                        if (!string.IsNullOrEmpty(savedPath))
+                        if (string.IsNullOrEmpty(meshSavePath))
                         {
-                            var savedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
-                            if (savedMesh != null)
-                            {
-                                lodMesh = savedMesh;
-                            }
+                            meshSavePath = DefaultMeshSaveFolder;
                         }
+                        meshSavePath = GetObjectMeshSaveFolder(meshSavePath, sourceObject.name);
+                        EnsureDirectoryExists(meshSavePath);
+                        result.SavedMeshPaths = new string[settings.lodLevelCount];
                     }
 
-                    result.GeneratedMeshes[i] = lodMesh;
-
-                    // Create LOD GameObject based on renderer type
-                    Renderer lodRenderer;
-
-                    if (rendererType == MeshRendererType.SkinnedMeshRenderer)
+                    // Generate each LOD level
+                    for (var i = 0; i < settings.lodLevelCount; i++)
                     {
-                        lodRenderer = CreateSkinnedLODObject(
-                            sourceObject,
-                            sourceSkinnedRenderer,
-                            lodGroupObject.transform,
-                            lodMesh,
-                            originalMaterials,
-                            i);
-                    }
-                    else
-                    {
-                        lodRenderer = CreateStaticLODObject(
-                            sourceObject.name,
-                            lodGroupObject.transform,
-                            originalTransform,
-                            lodMesh,
-                            originalMaterials,
-                            i,
-                            sourceMeshRenderer);
-                    }
+                        var quality = settings.GetQualityFactor(i);
+                        var screenHeight = settings.GetScreenTransitionHeight(i);
 
-                    lods[i] = new LOD(screenHeight, new[] { lodRenderer });
+                        Mesh lodMesh;
+                        if (i == 0)
+                        {
+                            // LOD0 uses original mesh
+                            lodMesh = originalMesh;
+                        }
+                        else
+                        {
+                            // Simplify mesh for this LOD level
+                            lodMesh = SimplifyMesh(originalMesh, quality, simplificationOptions);
+                            lodMesh.name = $"{originalMesh.name}_LOD{i}";
+                        }
+
+                        result.LODVertexCounts[i] = lodMesh.vertexCount;
+                        result.LODTriangleCounts[i] = GetTriangleCount(lodMesh);
+
+                        // Save mesh to assets if requested
+                        if (saveMeshesToAssets && i > 0)
+                        {
+                            var savedPath = SaveMeshAsset(lodMesh, meshSavePath, $"{sourceObject.name}_LOD{i}");
+                            result.SavedMeshPaths[i] = savedPath;
+                        }
+
+                        result.GeneratedMeshes[i] = lodMesh;
+
+                        // Create LOD GameObject based on renderer type
+                        Renderer lodRenderer;
+
+                        if (rendererType == MeshRendererType.SkinnedMeshRenderer)
+                        {
+                            lodRenderer = CreateSkinnedLODObject(
+                                sourceObject,
+                                sourceSkinnedRenderer,
+                                lodGroupObject.transform,
+                                lodMesh,
+                                originalMaterials,
+                                i);
+                        }
+                        else
+                        {
+                            lodRenderer = CreateStaticLODObject(
+                                sourceObject.name,
+                                lodGroupObject.transform,
+                                originalTransform,
+                                lodMesh,
+                                originalMaterials,
+                                i,
+                                sourceMeshRenderer);
+                        }
+
+                        lods[i] = new LOD(screenHeight, new[] { lodRenderer });
+                    }
                 }
 
                 // Add culled level if enabled
@@ -248,16 +380,6 @@ namespace Plugins.AutoLODGenerator.Editor
                 var generatedMeshes = new List<Mesh>();
                 var savedMeshPaths = saveMeshesToAssets ? new List<string>() : null;
 
-                if (saveMeshesToAssets)
-                {
-                    if (string.IsNullOrEmpty(meshSavePath))
-                    {
-                        meshSavePath = DefaultMeshSaveFolder;
-                    }
-                    meshSavePath = GetObjectMeshSaveFolder(meshSavePath, sourceObject.name);
-                    EnsureDirectoryExists(meshSavePath);
-                }
-
                 var originalTransform = sourceObject.transform;
                 var lodGroupObject = new GameObject($"{sourceObject.name}_LODGroup")
                 {
@@ -275,58 +397,66 @@ namespace Plugins.AutoLODGenerator.Editor
                 var lods = new LOD[totalLODCount];
                 var simplificationOptions = settings.CreateSimplificationOptions();
 
-                for (var i = 0; i < settings.lodLevelCount; i++)
+                using (saveMeshesToAssets ? BeginAssetBatchScope() : null)
                 {
-                    var quality = settings.GetQualityFactor(i);
-                    var screenHeight = settings.GetScreenTransitionHeight(i);
-                    var levelRoot = CreateCompositeLevelRoot(sourceObject, lodGroupObject.transform, i);
-                    var transformMap = new Dictionary<Transform, Transform>
+                    if (saveMeshesToAssets)
                     {
-                        { originalTransform, levelRoot.transform }
-                    };
-                    var lodRenderers = new List<Renderer>();
-
-                    foreach (var sourceRenderer in sourceRenderers)
-                    {
-                        var lodMesh = i == 0
-                            ? sourceRenderer.Mesh
-                            : SimplifyMesh(sourceRenderer.Mesh, quality, simplificationOptions);
-
-                        if (i > 0)
+                        if (string.IsNullOrEmpty(meshSavePath))
                         {
-                            lodMesh.name = $"{sourceRenderer.Mesh.name}_LOD{i}";
+                            meshSavePath = DefaultMeshSaveFolder;
                         }
-
-                        result.LODVertexCounts[i] += lodMesh.vertexCount;
-                        result.LODTriangleCounts[i] += GetTriangleCount(lodMesh);
-
-                        if (saveMeshesToAssets && i > 0)
-                        {
-                            var meshName = GetRendererMeshAssetName(sourceObject, sourceRenderer.Renderer, $"LOD{i}");
-                            var savedPath = SaveMeshAsset(lodMesh, meshSavePath, meshName);
-                            if (!string.IsNullOrEmpty(savedPath))
-                            {
-                                savedMeshPaths.Add(savedPath);
-                                var savedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
-                                if (savedMesh != null)
-                                {
-                                    lodMesh = savedMesh;
-                                }
-                            }
-                        }
-
-                        generatedMeshes.Add(lodMesh);
-
-                        var targetTransform = EnsureMirroredTransform(
-                            originalTransform,
-                            sourceRenderer.Renderer.transform,
-                            levelRoot.transform,
-                            transformMap);
-                        var lodRenderer = CreateCompositeRenderer(sourceRenderer, targetTransform.gameObject, lodMesh);
-                        lodRenderers.Add(lodRenderer);
+                        meshSavePath = GetObjectMeshSaveFolder(meshSavePath, sourceObject.name);
+                        EnsureDirectoryExists(meshSavePath);
                     }
 
-                    lods[i] = new LOD(screenHeight, lodRenderers.ToArray());
+                    for (var i = 0; i < settings.lodLevelCount; i++)
+                    {
+                        var quality = settings.GetQualityFactor(i);
+                        var screenHeight = settings.GetScreenTransitionHeight(i);
+                        var levelRoot = CreateCompositeLevelRoot(sourceObject, lodGroupObject.transform, i);
+                        var transformMap = new Dictionary<Transform, Transform>
+                        {
+                            { originalTransform, levelRoot.transform }
+                        };
+                        var lodRenderers = new List<Renderer>();
+
+                        foreach (var sourceRenderer in sourceRenderers)
+                        {
+                            var lodMesh = i == 0
+                                ? sourceRenderer.Mesh
+                                : SimplifyMesh(sourceRenderer.Mesh, quality, simplificationOptions);
+
+                            if (i > 0)
+                            {
+                                lodMesh.name = $"{sourceRenderer.Mesh.name}_LOD{i}";
+                            }
+
+                            result.LODVertexCounts[i] += lodMesh.vertexCount;
+                            result.LODTriangleCounts[i] += GetTriangleCount(lodMesh);
+
+                            if (saveMeshesToAssets && i > 0)
+                            {
+                                var meshName = GetRendererMeshAssetName(sourceObject, sourceRenderer.Renderer, $"LOD{i}");
+                                var savedPath = SaveMeshAsset(lodMesh, meshSavePath, meshName);
+                                if (!string.IsNullOrEmpty(savedPath))
+                                {
+                                    savedMeshPaths.Add(savedPath);
+                                }
+                            }
+
+                            generatedMeshes.Add(lodMesh);
+
+                            var targetTransform = EnsureMirroredTransform(
+                                originalTransform,
+                                sourceRenderer.Renderer.transform,
+                                levelRoot.transform,
+                                transformMap);
+                            var lodRenderer = CreateCompositeRenderer(sourceRenderer, targetTransform.gameObject, lodMesh);
+                            lodRenderers.Add(lodRenderer);
+                        }
+
+                        lods[i] = new LOD(screenHeight, lodRenderers.ToArray());
+                    }
                 }
 
                 if (settings.includeCulledLevel)
@@ -498,24 +628,17 @@ namespace Plugins.AutoLODGenerator.Editor
                 // Save mesh to assets if requested
                 if (saveMeshToAssets)
                 {
-                    if (string.IsNullOrEmpty(meshSavePath))
+                    using (BeginAssetBatchScope())
                     {
-                        meshSavePath = DefaultMeshSaveFolder;
-                    }
-                    meshSavePath = GetObjectMeshSaveFolder(meshSavePath, sourceObject.name);
-                    EnsureDirectoryExists(meshSavePath);
-
-                    var savedPath = SaveMeshAsset(simplifiedMesh, meshSavePath, $"{sourceObject.name}{suffix}");
-                    result.SavedMeshPaths = new[] { savedPath };
-
-                    // Reload the saved mesh
-                    if (!string.IsNullOrEmpty(savedPath))
-                    {
-                        var savedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
-                        if (savedMesh != null)
+                        if (string.IsNullOrEmpty(meshSavePath))
                         {
-                            simplifiedMesh = savedMesh;
+                            meshSavePath = DefaultMeshSaveFolder;
                         }
+                        meshSavePath = GetObjectMeshSaveFolder(meshSavePath, sourceObject.name);
+                        EnsureDirectoryExists(meshSavePath);
+
+                        var savedPath = SaveMeshAsset(simplifiedMesh, meshSavePath, $"{sourceObject.name}{suffix}");
+                        result.SavedMeshPaths = new[] { savedPath };
                     }
                 }
 
@@ -604,16 +727,6 @@ namespace Plugins.AutoLODGenerator.Editor
                 var generatedMeshes = new List<Mesh>();
                 var savedMeshPaths = saveMeshToAssets ? new List<string>() : null;
 
-                if (saveMeshToAssets)
-                {
-                    if (string.IsNullOrEmpty(meshSavePath))
-                    {
-                        meshSavePath = DefaultMeshSaveFolder;
-                    }
-                    meshSavePath = GetObjectMeshSaveFolder(meshSavePath, sourceObject.name);
-                    EnsureDirectoryExists(meshSavePath);
-                }
-
                 var originalTransform = sourceObject.transform;
                 var simplifiedObject = new GameObject($"{sourceObject.name}{suffix}")
                 {
@@ -630,40 +743,48 @@ namespace Plugins.AutoLODGenerator.Editor
                     { originalTransform, simplifiedObject.transform }
                 };
 
-                foreach (var sourceRenderer in sourceRenderers)
+                using (saveMeshToAssets ? BeginAssetBatchScope() : null)
                 {
-                    var simplifiedMesh = SimplifyMesh(
-                        sourceRenderer.Mesh,
-                        quality,
-                        settings?.CreateSimplificationOptions());
-                    simplifiedMesh.name = $"{sourceRenderer.Mesh.name}{suffix}";
-
-                    result.LODVertexCounts[0] += simplifiedMesh.vertexCount;
-                    result.LODTriangleCounts[0] += GetTriangleCount(simplifiedMesh);
-
                     if (saveMeshToAssets)
                     {
-                        var meshName = GetRendererMeshAssetName(sourceObject, sourceRenderer.Renderer, suffix);
-                        var savedPath = SaveMeshAsset(simplifiedMesh, meshSavePath, meshName);
-                        if (!string.IsNullOrEmpty(savedPath))
+                        if (string.IsNullOrEmpty(meshSavePath))
                         {
-                            savedMeshPaths.Add(savedPath);
-                            var savedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
-                            if (savedMesh != null)
-                            {
-                                simplifiedMesh = savedMesh;
-                            }
+                            meshSavePath = DefaultMeshSaveFolder;
                         }
+                        meshSavePath = GetObjectMeshSaveFolder(meshSavePath, sourceObject.name);
+                        EnsureDirectoryExists(meshSavePath);
                     }
 
-                    generatedMeshes.Add(simplifiedMesh);
+                    foreach (var sourceRenderer in sourceRenderers)
+                    {
+                        var simplifiedMesh = SimplifyMesh(
+                            sourceRenderer.Mesh,
+                            quality,
+                            settings?.CreateSimplificationOptions());
+                        simplifiedMesh.name = $"{sourceRenderer.Mesh.name}{suffix}";
 
-                    var targetTransform = EnsureMirroredTransform(
-                        originalTransform,
-                        sourceRenderer.Renderer.transform,
-                        simplifiedObject.transform,
-                        transformMap);
-                    CreateCompositeRenderer(sourceRenderer, targetTransform.gameObject, simplifiedMesh);
+                        result.LODVertexCounts[0] += simplifiedMesh.vertexCount;
+                        result.LODTriangleCounts[0] += GetTriangleCount(simplifiedMesh);
+
+                        if (saveMeshToAssets)
+                        {
+                            var meshName = GetRendererMeshAssetName(sourceObject, sourceRenderer.Renderer, suffix);
+                            var savedPath = SaveMeshAsset(simplifiedMesh, meshSavePath, meshName);
+                            if (!string.IsNullOrEmpty(savedPath))
+                            {
+                                savedMeshPaths.Add(savedPath);
+                            }
+                        }
+
+                        generatedMeshes.Add(simplifiedMesh);
+
+                        var targetTransform = EnsureMirroredTransform(
+                            originalTransform,
+                            sourceRenderer.Renderer.transform,
+                            simplifiedObject.transform,
+                            transformMap);
+                        CreateCompositeRenderer(sourceRenderer, targetTransform.gameObject, simplifiedMesh);
+                    }
                 }
 
                 Undo.RegisterCreatedObjectUndo(simplifiedObject, $"Simplify {sourceObject.name}");
@@ -738,19 +859,22 @@ namespace Plugins.AutoLODGenerator.Editor
             var successCount = 0;
             var failureCount = 0;
 
-            for (var i = 0; i < sourceObjects.Length; i++)
+            using (saveMeshesToAssets && sourceObjects.Length > 0 ? BeginAssetBatchScope() : null)
             {
-                var obj = sourceObjects[i];
-                var progress = (float)i / sourceObjects.Length;
-                progressCallback?.Invoke(progress, $"Processing {obj.name}... ({i + 1}/{sourceObjects.Length})");
+                for (var i = 0; i < sourceObjects.Length; i++)
+                {
+                    var obj = sourceObjects[i];
+                    var progress = (float)i / sourceObjects.Length;
+                    progressCallback?.Invoke(progress, $"Processing {obj.name}... ({i + 1}/{sourceObjects.Length})");
 
-                var result = GenerateLODGroup(obj, settings, saveMeshesToAssets, meshSavePath);
-                results.Add(result);
+                    var result = GenerateLODGroup(obj, settings, saveMeshesToAssets, meshSavePath);
+                    results.Add(result);
 
-                if (result.Success)
-                    successCount++;
-                else
-                    failureCount++;
+                    if (result.Success)
+                        successCount++;
+                    else
+                        failureCount++;
+                }
             }
 
             stopwatch.Stop();
@@ -838,53 +962,52 @@ namespace Plugins.AutoLODGenerator.Editor
 
             var baseName = lodGroupObject.name.Replace("_LODGroup", "");
             folderPath = GetObjectMeshSaveFolder(folderPath, baseName);
-            EnsureDirectoryExists(folderPath);
 
             var savedPaths = new List<string>();
             var lods = lodGroup.GetLODs();
 
-            for (var lodIndex = 0; lodIndex < lods.Length; lodIndex++)
+            using (BeginAssetBatchScope())
             {
-                var lod = lods[lodIndex];
-                foreach (var renderer in lod.renderers)
+                EnsureDirectoryExists(folderPath);
+
+                for (var lodIndex = 0; lodIndex < lods.Length; lodIndex++)
                 {
-                    if (renderer == null) continue;
+                    var lod = lods[lodIndex];
+                    foreach (var renderer in lod.renderers)
+                    {
+                        if (renderer == null) continue;
 
-                    Mesh mesh = null;
-                    bool isSkinned = false;
-                    MeshFilter meshFilter = null;
-                    
-                    if (renderer is SkinnedMeshRenderer skinnedRenderer)
-                    {
-                        mesh = skinnedRenderer.sharedMesh;
-                        isSkinned = true;
-                    }
-                    else if (renderer.TryGetComponent<MeshFilter>(out meshFilter))
-                    {
-                        mesh = meshFilter.sharedMesh;
-                    }
+                        Mesh mesh = null;
+                        bool isSkinned = false;
+                        MeshFilter meshFilter = null;
 
-                    if (mesh != null && !AssetDatabase.Contains(mesh))
-                    {
-                        // This is an unsaved mesh - save it
-                        var meshName = $"{baseName}_LOD{lodIndex}";
-                        var savedPath = SaveMeshAsset(mesh, folderPath, meshName);
-                        
-                        if (!string.IsNullOrEmpty(savedPath))
+                        if (renderer is SkinnedMeshRenderer skinnedRenderer)
                         {
-                            savedPaths.Add(savedPath);
-                            
-                            // Reload the saved mesh and assign it back
-                            var savedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
-                            if (savedMesh != null)
+                            mesh = skinnedRenderer.sharedMesh;
+                            isSkinned = true;
+                        }
+                        else if (renderer.TryGetComponent<MeshFilter>(out meshFilter))
+                        {
+                            mesh = meshFilter.sharedMesh;
+                        }
+
+                        if (mesh != null && !AssetDatabase.Contains(mesh))
+                        {
+                            // This is an unsaved mesh - save it
+                            var meshName = $"{baseName}_LOD{lodIndex}";
+                            var savedPath = SaveMeshAsset(mesh, folderPath, meshName);
+
+                            if (!string.IsNullOrEmpty(savedPath))
                             {
+                                savedPaths.Add(savedPath);
+
                                 if (isSkinned)
                                 {
-                                    ((SkinnedMeshRenderer)renderer).sharedMesh = savedMesh;
+                                    ((SkinnedMeshRenderer)renderer).sharedMesh = mesh;
                                 }
                                 else
                                 {
-                                    meshFilter.sharedMesh = savedMesh;
+                                    meshFilter.sharedMesh = mesh;
                                 }
                             }
                         }
@@ -929,7 +1052,8 @@ namespace Plugins.AutoLODGenerator.Editor
                     meshName = meshName.Replace(c, '_');
                 }
 
-                var assetPath = $"{folderPath}/{meshName}.asset";
+                var normalizedFolderPath = folderPath.Replace('\\', '/').Trim().TrimEnd('/');
+                var assetPath = $"{normalizedFolderPath}/{meshName}.asset";
 
                 // Handle duplicates
                 assetPath = AssetDatabase.GenerateUniqueAssetPath(assetPath);
@@ -937,7 +1061,15 @@ namespace Plugins.AutoLODGenerator.Editor
                 // Save the mesh directly (meshes passed in are always newly created)
                 mesh.name = meshName;
                 AssetDatabase.CreateAsset(mesh, assetPath);
-                AssetDatabase.SaveAssets();
+
+                if (IsAssetSaveDeferred)
+                {
+                    _hasPendingAssetSaves = true;
+                }
+                else
+                {
+                    AssetDatabase.SaveAssets();
+                }
 
                 Debug.Log($"[Auto LOD] Mesh saved to: {assetPath}");
                 return assetPath;
@@ -972,15 +1104,18 @@ namespace Plugins.AutoLODGenerator.Editor
             var baseName = result.SourceObject != null ? result.SourceObject.name : "Mesh";
             folderPath = GetObjectMeshSaveFolder(folderPath, baseName);
 
-            for (var i = 0; i < result.GeneratedMeshes.Length; i++)
+            using (BeginAssetBatchScope())
             {
-                var mesh = result.GeneratedMeshes[i];
-                if (mesh != null && !AssetDatabase.Contains(mesh))
+                for (var i = 0; i < result.GeneratedMeshes.Length; i++)
                 {
-                    var path = SaveMeshAsset(mesh, folderPath, $"{baseName}_LOD{i}");
-                    if (!string.IsNullOrEmpty(path))
+                    var mesh = result.GeneratedMeshes[i];
+                    if (mesh != null && !AssetDatabase.Contains(mesh))
                     {
-                        paths.Add(path);
+                        var path = SaveMeshAsset(mesh, folderPath, $"{baseName}_LOD{i}");
+                        if (!string.IsNullOrEmpty(path))
+                        {
+                            paths.Add(path);
+                        }
                     }
                 }
             }
@@ -1026,12 +1161,43 @@ namespace Plugins.AutoLODGenerator.Editor
             return folderName.Trim();
         }
 
-        private static void EnsureDirectoryExists(string path)
+        internal static void EnsureDirectoryExists(string path)
         {
-            if (!Directory.Exists(path))
+            if (string.IsNullOrWhiteSpace(path))
             {
-                Directory.CreateDirectory(path);
-                AssetDatabase.Refresh();
+                return;
+            }
+
+            var normalizedPath = path.Replace('\\', '/').Trim().TrimEnd('/');
+            if (string.IsNullOrEmpty(normalizedPath) ||
+                string.Equals(normalizedPath, "Assets", StringComparison.OrdinalIgnoreCase) ||
+                AssetDatabase.IsValidFolder(normalizedPath))
+            {
+                return;
+            }
+
+            if (normalizedPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
+            {
+                var segments = normalizedPath.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                var currentPath = "Assets";
+
+                for (var i = 1; i < segments.Length; i++)
+                {
+                    var nextPath = $"{currentPath}/{segments[i]}";
+                    if (!AssetDatabase.IsValidFolder(nextPath))
+                    {
+                        AssetDatabase.CreateFolder(currentPath, segments[i]);
+                    }
+
+                    currentPath = nextPath;
+                }
+
+                return;
+            }
+
+            if (!Directory.Exists(normalizedPath))
+            {
+                Directory.CreateDirectory(normalizedPath);
             }
         }
 
