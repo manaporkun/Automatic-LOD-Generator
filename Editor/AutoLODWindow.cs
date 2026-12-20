@@ -44,6 +44,8 @@ namespace Plugins.AutoLODGenerator.Editor
         private float _processingProgress;
         private string _processingStatus = "";
         private BatchProcessingResult _lastBatchResult;
+        private Dictionary<SimplificationCacheKey, Mesh> _batchSimplificationCache;
+        private EditorApplication.CallbackFunction _batchUpdateCallback;
 
         // Mesh saving options
         private bool _saveMeshesToAssets = true;
@@ -104,6 +106,7 @@ namespace Plugins.AutoLODGenerator.Editor
         private void OnDisable()
         {
             Selection.selectionChanged -= OnSelectionChanged;
+            CleanupBatchProcessing();
         }
 
         private void OnSelectionChanged()
@@ -947,6 +950,8 @@ namespace Plugins.AutoLODGenerator.Editor
 
         private void ProcessBatch()
         {
+            CleanupBatchProcessing();
+
             _isProcessing = true;
             _processingProgress = 0f;
             _processingStatus = "Starting...";
@@ -958,57 +963,93 @@ namespace Plugins.AutoLODGenerator.Editor
             var successCount = 0;
             var failureCount = 0;
             var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            var batchCache = new Dictionary<SimplificationCacheKey, Mesh>();
+            _batchSimplificationCache = batchCache;
 
             void ProcessNext()
             {
-                if (index >= objects.Length)
+                try
                 {
-                    EditorApplication.update -= ProcessNext;
-                    stopwatch.Stop();
-
-                    _lastBatchResult = new BatchProcessingResult
+                    if (index >= objects.Length)
                     {
-                        TotalObjects = objects.Length,
-                        SuccessCount = successCount,
-                        FailureCount = failureCount,
-                        Results = results.ToArray(),
-                        ProcessingTimeSeconds = (float)stopwatch.Elapsed.TotalSeconds
-                    };
+                        stopwatch.Stop();
 
-                    _isProcessing = false;
-                    _processingProgress = 1f;
-                    _processingStatus = "Complete!";
+                        _lastBatchResult = new BatchProcessingResult
+                        {
+                            TotalObjects = objects.Length,
+                            SuccessCount = successCount,
+                            FailureCount = failureCount,
+                            Results = results.ToArray(),
+                            ProcessingTimeSeconds = (float)stopwatch.Elapsed.TotalSeconds
+                        };
 
-                    if (_lastBatchResult.AllSucceeded)
-                    {
-                        Debug.Log($"[Auto LOD] Batch processing complete: {successCount} objects processed in {_lastBatchResult.ProcessingTimeSeconds:F2}s");
+                        _processingProgress = 1f;
+                        _processingStatus = "Complete!";
+                        CleanupBatchProcessing();
+
+                        if (_lastBatchResult.AllSucceeded)
+                        {
+                            Debug.Log($"[Auto LOD] Batch processing complete: {successCount} objects processed in {_lastBatchResult.ProcessingTimeSeconds:F2}s");
+                        }
+                        else
+                        {
+                            Debug.LogWarning($"[Auto LOD] Batch processing complete with errors: {successCount} succeeded, {failureCount} failed");
+                        }
+
+                        Repaint();
+                        return;
                     }
+
+                    var obj = objects[index];
+                    var objName = obj != null ? obj.name : "(null)";
+                    _processingProgress = (float)index / objects.Length;
+                    _processingStatus = $"Processing {objName}... ({index + 1}/{objects.Length})";
+
+                    var result = LODGeneratorCore.GenerateLODGroup(
+                        obj,
+                        settings,
+                        _saveMeshesToAssets,
+                        _meshSavePath,
+                        batchCache);
+                    results.Add(result);
+
+                    if (result.Success)
+                        successCount++;
                     else
-                    {
-                        Debug.LogWarning($"[Auto LOD] Batch processing complete with errors: {successCount} succeeded, {failureCount} failed");
-                    }
+                        failureCount++;
 
+                    index++;
                     Repaint();
-                    return;
                 }
-
-                var obj = objects[index];
-                _processingProgress = (float)index / objects.Length;
-                _processingStatus = $"Processing {obj.name}... ({index + 1}/{objects.Length})";
-
-                var result = LODGeneratorCore.GenerateLODGroup(obj, settings, _saveMeshesToAssets, _meshSavePath);
-                results.Add(result);
-
-                if (result.Success)
-                    successCount++;
-                else
-                    failureCount++;
-
-                index++;
-                Repaint();
+                catch (System.Exception ex)
+                {
+                    stopwatch.Stop();
+                    _processingStatus = "Failed";
+                    CleanupBatchProcessing();
+                    Debug.LogException(ex);
+                    Repaint();
+                }
             }
 
-            EditorApplication.update += ProcessNext;
+            _batchUpdateCallback = ProcessNext;
+            EditorApplication.update += _batchUpdateCallback;
+        }
+
+        private void CleanupBatchProcessing()
+        {
+            if (_batchUpdateCallback != null)
+            {
+                EditorApplication.update -= _batchUpdateCallback;
+                _batchUpdateCallback = null;
+            }
+
+            if (_batchSimplificationCache != null)
+            {
+                _batchSimplificationCache.Clear();
+                _batchSimplificationCache = null;
+            }
+
+            _isProcessing = false;
         }
 
         private void DrawBatchResults()

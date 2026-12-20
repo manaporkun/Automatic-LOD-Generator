@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Linq;
 using UnityEditor;
 using UnityEngine;
@@ -44,20 +45,28 @@ namespace Plugins.AutoLODGenerator.Editor
 
             var successCount = 0;
             var failCount = 0;
+            var simplificationCache = new Dictionary<SimplificationCacheKey, Mesh>();
 
-            foreach (var obj in selectedObjects)
+            try
             {
-                var result = LODGeneratorCore.GenerateLODGroup(obj, settings);
-                if (result.Success)
+                foreach (var obj in selectedObjects)
                 {
-                    successCount++;
-                    Debug.Log($"[Auto LOD] Generated LOD group for '{obj.name}'");
+                    var result = LODGeneratorCore.GenerateLODGroup(obj, settings, false, null, simplificationCache);
+                    if (result.Success)
+                    {
+                        successCount++;
+                        Debug.Log($"[Auto LOD] Generated LOD group for '{obj.name}'");
+                    }
+                    else
+                    {
+                        failCount++;
+                        Debug.LogWarning($"[Auto LOD] Failed to generate LOD for '{obj.name}': {result.ErrorMessage}");
+                    }
                 }
-                else
-                {
-                    failCount++;
-                    Debug.LogWarning($"[Auto LOD] Failed to generate LOD for '{obj.name}': {result.ErrorMessage}");
-                }
+            }
+            finally
+            {
+                simplificationCache.Clear();
             }
 
             if (failCount == 0)
@@ -92,17 +101,33 @@ namespace Plugins.AutoLODGenerator.Editor
                 return;
             }
 
-            foreach (var obj in selectedObjects)
+            var simplificationCache = new Dictionary<SimplificationCacheKey, Mesh>();
+
+            try
             {
-                var result = LODGeneratorCore.GenerateSimplifiedMesh(obj, 0.5f);
-                if (result.Success)
+                foreach (var obj in selectedObjects)
                 {
-                    Debug.Log($"[Auto LOD] Simplified '{obj.name}': {result.OriginalVertexCount} -> {result.LODVertexCounts[0]} vertices");
+                    var result = LODGeneratorCore.GenerateSimplifiedMesh(
+                        obj,
+                        0.5f,
+                        "_Simplified",
+                        false,
+                        null,
+                        null,
+                        simplificationCache);
+                    if (result.Success)
+                    {
+                        Debug.Log($"[Auto LOD] Simplified '{obj.name}': {result.OriginalVertexCount} -> {result.LODVertexCounts[0]} vertices");
+                    }
+                    else
+                    {
+                        Debug.LogWarning($"[Auto LOD] Failed to simplify '{obj.name}': {result.ErrorMessage}");
+                    }
                 }
-                else
-                {
-                    Debug.LogWarning($"[Auto LOD] Failed to simplify '{obj.name}': {result.ErrorMessage}");
-                }
+            }
+            finally
+            {
+                simplificationCache.Clear();
             }
         }
 
@@ -303,19 +328,27 @@ namespace Plugins.AutoLODGenerator.Editor
             settings.ApplyPreset(preset);
 
             var successCount = 0;
+            var simplificationCache = new Dictionary<SimplificationCacheKey, Mesh>();
 
-            foreach (var obj in selectedObjects)
+            try
             {
-                var result = LODGeneratorCore.GenerateLODGroup(obj, settings);
-                if (result.Success)
+                foreach (var obj in selectedObjects)
                 {
-                    successCount++;
-                    Debug.Log($"[Auto LOD] Generated LOD group for '{obj.name}' using {preset} preset");
+                    var result = LODGeneratorCore.GenerateLODGroup(obj, settings, false, null, simplificationCache);
+                    if (result.Success)
+                    {
+                        successCount++;
+                        Debug.Log($"[Auto LOD] Generated LOD group for '{obj.name}' using {preset} preset");
+                    }
+                    else
+                    {
+                        Debug.LogWarning($"[Auto LOD] Failed: {result.ErrorMessage}");
+                    }
                 }
-                else
-                {
-                    Debug.LogWarning($"[Auto LOD] Failed: {result.ErrorMessage}");
-                }
+            }
+            finally
+            {
+                simplificationCache.Clear();
             }
 
             Debug.Log($"[Auto LOD] Generated {successCount}/{selectedObjects.Length} LOD groups with {preset} preset");
@@ -324,18 +357,33 @@ namespace Plugins.AutoLODGenerator.Editor
         private static void SimplifySelected(float quality)
         {
             var selectedObjects = GetValidSelectedObjects();
+            var simplificationCache = new Dictionary<SimplificationCacheKey, Mesh>();
 
-            foreach (var obj in selectedObjects)
+            try
             {
-                var result = LODGeneratorCore.GenerateSimplifiedMesh(obj, quality);
-                if (result.Success)
+                foreach (var obj in selectedObjects)
                 {
-                    Debug.Log($"[Auto LOD] Simplified '{obj.name}' to {quality * 100}%: {result.OriginalVertexCount} -> {result.LODVertexCounts[0]} vertices");
+                    var result = LODGeneratorCore.GenerateSimplifiedMesh(
+                        obj,
+                        quality,
+                        "_Simplified",
+                        false,
+                        null,
+                        null,
+                        simplificationCache);
+                    if (result.Success)
+                    {
+                        Debug.Log($"[Auto LOD] Simplified '{obj.name}' to {quality * 100}%: {result.OriginalVertexCount} -> {result.LODVertexCounts[0]} vertices");
+                    }
+                    else
+                    {
+                        Debug.LogWarning($"[Auto LOD] Failed to simplify '{obj.name}': {result.ErrorMessage}");
+                    }
                 }
-                else
-                {
-                    Debug.LogWarning($"[Auto LOD] Failed to simplify '{obj.name}': {result.ErrorMessage}");
-                }
+            }
+            finally
+            {
+                simplificationCache.Clear();
             }
         }
 
