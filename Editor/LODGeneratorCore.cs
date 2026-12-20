@@ -2,14 +2,139 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.CompilerServices;
 using UnityEngine;
 using UnityEditor;
 using UnityMeshSimplifier;
 using Debug = UnityEngine.Debug;
 using Object = UnityEngine.Object;
 
+[assembly: InternalsVisibleTo("Plugins.AutoLODGenerator.Editor.Tests")]
+
 namespace Plugins.AutoLODGenerator.Editor
 {
+    /// <summary>
+    /// Value-type cache key identifying a unique mesh simplification request within a scoped operation or batch.
+    /// </summary>
+    internal readonly struct SimplificationCacheKey : IEquatable<SimplificationCacheKey>
+    {
+        private readonly int _sourceMeshInstanceId;
+        private readonly float _quality;
+        private readonly bool _hasOptions;
+        private readonly bool _enableSmartLink;
+        private readonly double _vertexLinkDistance;
+        private readonly bool _preserveBorderEdges;
+        private readonly bool _preserveUVSeamEdges;
+        private readonly bool _preserveUVFoldoverEdges;
+        private readonly int _maxIterationCount;
+        private readonly double _agressiveness;
+        private readonly bool _preserveSurfaceCurvature;
+        private readonly bool _manualUVComponentCount;
+        private readonly int _uvComponentCount;
+
+        public SimplificationCacheKey(Mesh sourceMesh, float quality, SimplificationOptions? options)
+        {
+            if (sourceMesh == null)
+                throw new ArgumentNullException(nameof(sourceMesh));
+
+            _sourceMeshInstanceId = sourceMesh.GetInstanceID();
+
+            var clampedQuality = Mathf.Clamp01(quality);
+            _quality = clampedQuality == 0f ? 0f : clampedQuality;
+
+            _hasOptions = options.HasValue;
+            if (options.HasValue)
+            {
+                var opt = options.Value;
+                _enableSmartLink = opt.EnableSmartLink;
+                _vertexLinkDistance = opt.VertexLinkDistance == 0d ? 0d : opt.VertexLinkDistance;
+                _preserveBorderEdges = opt.PreserveBorderEdges;
+                _preserveUVSeamEdges = opt.PreserveUVSeamEdges;
+                _preserveUVFoldoverEdges = opt.PreserveUVFoldoverEdges;
+                _maxIterationCount = opt.MaxIterationCount;
+                _agressiveness = opt.Agressiveness == 0d ? 0d : opt.Agressiveness;
+                _preserveSurfaceCurvature = opt.PreserveSurfaceCurvature;
+                _manualUVComponentCount = opt.ManualUVComponentCount;
+                _uvComponentCount = opt.UVComponentCount;
+            }
+            else
+            {
+                _enableSmartLink = false;
+                _vertexLinkDistance = 0d;
+                _preserveBorderEdges = false;
+                _preserveUVSeamEdges = false;
+                _preserveUVFoldoverEdges = false;
+                _maxIterationCount = 0;
+                _agressiveness = 0d;
+                _preserveSurfaceCurvature = false;
+                _manualUVComponentCount = false;
+                _uvComponentCount = 0;
+            }
+        }
+
+        public bool Equals(SimplificationCacheKey other)
+        {
+            if (_sourceMeshInstanceId != other._sourceMeshInstanceId ||
+                !_quality.Equals(other._quality) ||
+                _hasOptions != other._hasOptions)
+            {
+                return false;
+            }
+
+            if (!_hasOptions)
+            {
+                return true;
+            }
+
+            return _enableSmartLink == other._enableSmartLink &&
+                   _vertexLinkDistance.Equals(other._vertexLinkDistance) &&
+                   _preserveBorderEdges == other._preserveBorderEdges &&
+                   _preserveUVSeamEdges == other._preserveUVSeamEdges &&
+                   _preserveUVFoldoverEdges == other._preserveUVFoldoverEdges &&
+                   _maxIterationCount == other._maxIterationCount &&
+                   _agressiveness.Equals(other._agressiveness) &&
+                   _preserveSurfaceCurvature == other._preserveSurfaceCurvature &&
+                   _manualUVComponentCount == other._manualUVComponentCount &&
+                   _uvComponentCount == other._uvComponentCount;
+        }
+
+        public override bool Equals(object obj)
+        {
+            return obj is SimplificationCacheKey other && Equals(other);
+        }
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                var hash = 17;
+                hash = (hash * 397) ^ _sourceMeshInstanceId;
+                hash = (hash * 397) ^ _quality.GetHashCode();
+                hash = (hash * 397) ^ _hasOptions.GetHashCode();
+
+                if (_hasOptions)
+                {
+                    hash = (hash * 397) ^ _enableSmartLink.GetHashCode();
+                    hash = (hash * 397) ^ _vertexLinkDistance.GetHashCode();
+                    hash = (hash * 397) ^ _preserveBorderEdges.GetHashCode();
+                    hash = (hash * 397) ^ _preserveUVSeamEdges.GetHashCode();
+                    hash = (hash * 397) ^ _preserveUVFoldoverEdges.GetHashCode();
+                    hash = (hash * 397) ^ _maxIterationCount;
+                    hash = (hash * 397) ^ _agressiveness.GetHashCode();
+                    hash = (hash * 397) ^ _preserveSurfaceCurvature.GetHashCode();
+                    hash = (hash * 397) ^ _manualUVComponentCount.GetHashCode();
+                    hash = (hash * 397) ^ _uvComponentCount;
+                }
+
+                return hash;
+            }
+        }
+
+        public static bool operator ==(SimplificationCacheKey left, SimplificationCacheKey right) => left.Equals(right);
+
+        public static bool operator !=(SimplificationCacheKey left, SimplificationCacheKey right) => !left.Equals(right);
+    }
+
     /// <summary>
     /// Core LOD generation functionality.
     /// Handles mesh simplification and LOD group creation.
@@ -17,6 +142,8 @@ namespace Plugins.AutoLODGenerator.Editor
     public static class LODGeneratorCore
     {
         private const string DefaultMeshSaveFolder = "Assets/GeneratedLODs";
+
+        internal static Action<Mesh, float, SimplificationOptions?> OnSimplifyMeshCalled;
 
         #region LOD Group Generation
 
@@ -35,6 +162,30 @@ namespace Plugins.AutoLODGenerator.Editor
             bool saveMeshesToAssets = false,
             string meshSavePath = null)
         {
+            var simplificationCache = new Dictionary<SimplificationCacheKey, Mesh>();
+            try
+            {
+                return GenerateLODGroup(sourceObject, settings, saveMeshesToAssets, meshSavePath, simplificationCache);
+            }
+            finally
+            {
+                simplificationCache.Clear();
+            }
+        }
+
+        internal static LODGenerationResult GenerateLODGroup(
+            GameObject sourceObject,
+            LODGeneratorSettings settings,
+            bool saveMeshesToAssets,
+            string meshSavePath,
+            Dictionary<SimplificationCacheKey, Mesh> simplificationCache)
+        {
+            var ownsCache = simplificationCache == null;
+            if (ownsCache)
+            {
+                simplificationCache = new Dictionary<SimplificationCacheKey, Mesh>();
+            }
+
             var result = new LODGenerationResult
             {
                 SourceObject = sourceObject,
@@ -59,7 +210,12 @@ namespace Plugins.AutoLODGenerator.Editor
 
                 if (rendererType == MeshRendererType.Composite)
                 {
-                    return GenerateCompositeLODGroup(sourceObject, settings, saveMeshesToAssets, meshSavePath);
+                    return GenerateCompositeLODGroup(
+                        sourceObject,
+                        settings,
+                        saveMeshesToAssets,
+                        meshSavePath,
+                        simplificationCache);
                 }
 
                 settings.Validate();
@@ -100,7 +256,6 @@ namespace Plugins.AutoLODGenerator.Editor
                         meshSavePath = DefaultMeshSaveFolder;
                     }
                     meshSavePath = GetObjectMeshSaveFolder(meshSavePath, sourceObject.name);
-                    EnsureDirectoryExists(meshSavePath);
                     result.SavedMeshPaths = new string[settings.lodLevelCount];
                 }
 
@@ -131,6 +286,7 @@ namespace Plugins.AutoLODGenerator.Editor
                     var screenHeight = settings.GetScreenTransitionHeight(i);
 
                     Mesh lodMesh;
+                    SimplificationCacheKey cacheKey = default;
                     if (i == 0)
                     {
                         // LOD0 uses original mesh
@@ -138,9 +294,14 @@ namespace Plugins.AutoLODGenerator.Editor
                     }
                     else
                     {
-                        // Simplify mesh for this LOD level
-                        lodMesh = SimplifyMesh(originalMesh, quality, simplificationOptions);
-                        lodMesh.name = $"{originalMesh.name}_LOD{i}";
+                        // Simplify mesh for this LOD level (reusing cached result if available)
+                        lodMesh = GetOrSimplifyMesh(
+                            originalMesh,
+                            quality,
+                            simplificationOptions,
+                            $"{originalMesh.name}_LOD{i}",
+                            simplificationCache,
+                            out cacheKey);
                     }
 
                     result.LODVertexCounts[i] = lodMesh.vertexCount;
@@ -149,18 +310,14 @@ namespace Plugins.AutoLODGenerator.Editor
                     // Save mesh to assets if requested
                     if (saveMeshesToAssets && i > 0)
                     {
-                        var savedPath = SaveMeshAsset(lodMesh, meshSavePath, $"{sourceObject.name}_LOD{i}");
+                        lodMesh = SaveOrReuseMeshAsset(
+                            lodMesh,
+                            meshSavePath,
+                            $"{sourceObject.name}_LOD{i}",
+                            cacheKey,
+                            simplificationCache,
+                            out var savedPath);
                         result.SavedMeshPaths[i] = savedPath;
-
-                        // Reload the saved mesh
-                        if (!string.IsNullOrEmpty(savedPath))
-                        {
-                            var savedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
-                            if (savedMesh != null)
-                            {
-                                lodMesh = savedMesh;
-                            }
-                        }
                     }
 
                     result.GeneratedMeshes[i] = lodMesh;
@@ -213,6 +370,13 @@ namespace Plugins.AutoLODGenerator.Editor
                 result.ErrorMessage = $"Error generating LOD group: {ex.Message}";
                 Debug.LogException(ex);
             }
+            finally
+            {
+                if (ownsCache)
+                {
+                    simplificationCache.Clear();
+                }
+            }
 
             return result;
         }
@@ -221,8 +385,15 @@ namespace Plugins.AutoLODGenerator.Editor
             GameObject sourceObject,
             LODGeneratorSettings settings,
             bool saveMeshesToAssets = false,
-            string meshSavePath = null)
+            string meshSavePath = null,
+            Dictionary<SimplificationCacheKey, Mesh> simplificationCache = null)
         {
+            var ownsCache = simplificationCache == null;
+            if (ownsCache)
+            {
+                simplificationCache = new Dictionary<SimplificationCacheKey, Mesh>();
+            }
+
             var result = new LODGenerationResult
             {
                 SourceObject = sourceObject,
@@ -255,7 +426,6 @@ namespace Plugins.AutoLODGenerator.Editor
                         meshSavePath = DefaultMeshSaveFolder;
                     }
                     meshSavePath = GetObjectMeshSaveFolder(meshSavePath, sourceObject.name);
-                    EnsureDirectoryExists(meshSavePath);
                 }
 
                 var originalTransform = sourceObject.transform;
@@ -288,13 +458,21 @@ namespace Plugins.AutoLODGenerator.Editor
 
                     foreach (var sourceRenderer in sourceRenderers)
                     {
-                        var lodMesh = i == 0
-                            ? sourceRenderer.Mesh
-                            : SimplifyMesh(sourceRenderer.Mesh, quality, simplificationOptions);
-
-                        if (i > 0)
+                        Mesh lodMesh;
+                        SimplificationCacheKey cacheKey = default;
+                        if (i == 0)
                         {
-                            lodMesh.name = $"{sourceRenderer.Mesh.name}_LOD{i}";
+                            lodMesh = sourceRenderer.Mesh;
+                        }
+                        else
+                        {
+                            lodMesh = GetOrSimplifyMesh(
+                                sourceRenderer.Mesh,
+                                quality,
+                                simplificationOptions,
+                                $"{sourceRenderer.Mesh.name}_LOD{i}",
+                                simplificationCache,
+                                out cacheKey);
                         }
 
                         result.LODVertexCounts[i] += lodMesh.vertexCount;
@@ -303,15 +481,16 @@ namespace Plugins.AutoLODGenerator.Editor
                         if (saveMeshesToAssets && i > 0)
                         {
                             var meshName = GetRendererMeshAssetName(sourceObject, sourceRenderer.Renderer, $"LOD{i}");
-                            var savedPath = SaveMeshAsset(lodMesh, meshSavePath, meshName);
+                            lodMesh = SaveOrReuseMeshAsset(
+                                lodMesh,
+                                meshSavePath,
+                                meshName,
+                                cacheKey,
+                                simplificationCache,
+                                out var savedPath);
                             if (!string.IsNullOrEmpty(savedPath))
                             {
                                 savedMeshPaths.Add(savedPath);
-                                var savedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
-                                if (savedMesh != null)
-                                {
-                                    lodMesh = savedMesh;
-                                }
                             }
                         }
 
@@ -348,6 +527,13 @@ namespace Plugins.AutoLODGenerator.Editor
             {
                 result.ErrorMessage = $"Error generating composite LOD group: {ex.Message}";
                 Debug.LogException(ex);
+            }
+            finally
+            {
+                if (ownsCache)
+                {
+                    simplificationCache.Clear();
+                }
             }
 
             return result;
@@ -440,6 +626,39 @@ namespace Plugins.AutoLODGenerator.Editor
             string meshSavePath = null,
             LODGeneratorSettings settings = null)
         {
+            var simplificationCache = new Dictionary<SimplificationCacheKey, Mesh>();
+            try
+            {
+                return GenerateSimplifiedMesh(
+                    sourceObject,
+                    quality,
+                    suffix,
+                    saveMeshToAssets,
+                    meshSavePath,
+                    settings,
+                    simplificationCache);
+            }
+            finally
+            {
+                simplificationCache.Clear();
+            }
+        }
+
+        internal static LODGenerationResult GenerateSimplifiedMesh(
+            GameObject sourceObject,
+            float quality,
+            string suffix,
+            bool saveMeshToAssets,
+            string meshSavePath,
+            LODGeneratorSettings settings,
+            Dictionary<SimplificationCacheKey, Mesh> simplificationCache)
+        {
+            var ownsCache = simplificationCache == null;
+            if (ownsCache)
+            {
+                simplificationCache = new Dictionary<SimplificationCacheKey, Mesh>();
+            }
+
             var result = new LODGenerationResult
             {
                 SourceObject = sourceObject,
@@ -470,7 +689,8 @@ namespace Plugins.AutoLODGenerator.Editor
                         suffix,
                         saveMeshToAssets,
                         meshSavePath,
-                        settings);
+                        settings,
+                        simplificationCache);
                 }
 
                 quality = Mathf.Clamp01(quality);
@@ -487,10 +707,16 @@ namespace Plugins.AutoLODGenerator.Editor
                 result.OriginalVertexCount = originalMesh.vertexCount;
                 result.OriginalTriangleCount = GetTriangleCount(originalMesh);
 
-                // Simplify mesh
+                // Simplify mesh (reusing cached result if available)
                 settings?.Validate();
-                var simplifiedMesh = SimplifyMesh(originalMesh, quality, settings?.CreateSimplificationOptions());
-                simplifiedMesh.name = $"{originalMesh.name}{suffix}";
+                var simplificationOptions = settings?.CreateSimplificationOptions();
+                var simplifiedMesh = GetOrSimplifyMesh(
+                    originalMesh,
+                    quality,
+                    simplificationOptions,
+                    $"{originalMesh.name}{suffix}",
+                    simplificationCache,
+                    out var cacheKey);
 
                 result.LODVertexCounts = new[] { simplifiedMesh.vertexCount };
                 result.LODTriangleCounts = new[] { GetTriangleCount(simplifiedMesh) };
@@ -503,20 +729,15 @@ namespace Plugins.AutoLODGenerator.Editor
                         meshSavePath = DefaultMeshSaveFolder;
                     }
                     meshSavePath = GetObjectMeshSaveFolder(meshSavePath, sourceObject.name);
-                    EnsureDirectoryExists(meshSavePath);
 
-                    var savedPath = SaveMeshAsset(simplifiedMesh, meshSavePath, $"{sourceObject.name}{suffix}");
+                    simplifiedMesh = SaveOrReuseMeshAsset(
+                        simplifiedMesh,
+                        meshSavePath,
+                        $"{sourceObject.name}{suffix}",
+                        cacheKey,
+                        simplificationCache,
+                        out var savedPath);
                     result.SavedMeshPaths = new[] { savedPath };
-
-                    // Reload the saved mesh
-                    if (!string.IsNullOrEmpty(savedPath))
-                    {
-                        var savedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
-                        if (savedMesh != null)
-                        {
-                            simplifiedMesh = savedMesh;
-                        }
-                    }
                 }
 
                 result.GeneratedMeshes = new[] { simplifiedMesh };
@@ -566,6 +787,13 @@ namespace Plugins.AutoLODGenerator.Editor
                 result.ErrorMessage = $"Error simplifying mesh: {ex.Message}";
                 Debug.LogException(ex);
             }
+            finally
+            {
+                if (ownsCache)
+                {
+                    simplificationCache.Clear();
+                }
+            }
 
             return result;
         }
@@ -576,8 +804,15 @@ namespace Plugins.AutoLODGenerator.Editor
             string suffix = "_Simplified",
             bool saveMeshToAssets = false,
             string meshSavePath = null,
-            LODGeneratorSettings settings = null)
+            LODGeneratorSettings settings = null,
+            Dictionary<SimplificationCacheKey, Mesh> simplificationCache = null)
         {
+            var ownsCache = simplificationCache == null;
+            if (ownsCache)
+            {
+                simplificationCache = new Dictionary<SimplificationCacheKey, Mesh>();
+            }
+
             var result = new LODGenerationResult
             {
                 SourceObject = sourceObject,
@@ -611,7 +846,6 @@ namespace Plugins.AutoLODGenerator.Editor
                         meshSavePath = DefaultMeshSaveFolder;
                     }
                     meshSavePath = GetObjectMeshSaveFolder(meshSavePath, sourceObject.name);
-                    EnsureDirectoryExists(meshSavePath);
                 }
 
                 var originalTransform = sourceObject.transform;
@@ -630,13 +864,17 @@ namespace Plugins.AutoLODGenerator.Editor
                     { originalTransform, simplifiedObject.transform }
                 };
 
+                var simplificationOptions = settings?.CreateSimplificationOptions();
+
                 foreach (var sourceRenderer in sourceRenderers)
                 {
-                    var simplifiedMesh = SimplifyMesh(
+                    var simplifiedMesh = GetOrSimplifyMesh(
                         sourceRenderer.Mesh,
                         quality,
-                        settings?.CreateSimplificationOptions());
-                    simplifiedMesh.name = $"{sourceRenderer.Mesh.name}{suffix}";
+                        simplificationOptions,
+                        $"{sourceRenderer.Mesh.name}{suffix}",
+                        simplificationCache,
+                        out var cacheKey);
 
                     result.LODVertexCounts[0] += simplifiedMesh.vertexCount;
                     result.LODTriangleCounts[0] += GetTriangleCount(simplifiedMesh);
@@ -644,15 +882,16 @@ namespace Plugins.AutoLODGenerator.Editor
                     if (saveMeshToAssets)
                     {
                         var meshName = GetRendererMeshAssetName(sourceObject, sourceRenderer.Renderer, suffix);
-                        var savedPath = SaveMeshAsset(simplifiedMesh, meshSavePath, meshName);
+                        simplifiedMesh = SaveOrReuseMeshAsset(
+                            simplifiedMesh,
+                            meshSavePath,
+                            meshName,
+                            cacheKey,
+                            simplificationCache,
+                            out var savedPath);
                         if (!string.IsNullOrEmpty(savedPath))
                         {
                             savedMeshPaths.Add(savedPath);
-                            var savedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
-                            if (savedMesh != null)
-                            {
-                                simplifiedMesh = savedMesh;
-                            }
                         }
                     }
 
@@ -678,6 +917,13 @@ namespace Plugins.AutoLODGenerator.Editor
                 result.ErrorMessage = $"Error simplifying composite mesh: {ex.Message}";
                 Debug.LogException(ex);
             }
+            finally
+            {
+                if (ownsCache)
+                {
+                    simplificationCache.Clear();
+                }
+            }
 
             return result;
         }
@@ -697,6 +943,7 @@ namespace Plugins.AutoLODGenerator.Editor
                 throw new ArgumentNullException(nameof(sourceMesh));
 
             quality = Mathf.Clamp01(quality);
+            OnSimplifyMeshCalled?.Invoke(sourceMesh, quality, options);
 
             // If quality is 1.0, return a copy of the original
             if (Mathf.Approximately(quality, 1f))
@@ -737,20 +984,28 @@ namespace Plugins.AutoLODGenerator.Editor
             var results = new List<LODGenerationResult>();
             var successCount = 0;
             var failureCount = 0;
+            var simplificationCache = new Dictionary<SimplificationCacheKey, Mesh>();
 
-            for (var i = 0; i < sourceObjects.Length; i++)
+            try
             {
-                var obj = sourceObjects[i];
-                var progress = (float)i / sourceObjects.Length;
-                progressCallback?.Invoke(progress, $"Processing {obj.name}... ({i + 1}/{sourceObjects.Length})");
+                for (var i = 0; i < sourceObjects.Length; i++)
+                {
+                    var obj = sourceObjects[i];
+                    var progress = (float)i / sourceObjects.Length;
+                    progressCallback?.Invoke(progress, $"Processing {obj.name}... ({i + 1}/{sourceObjects.Length})");
 
-                var result = GenerateLODGroup(obj, settings, saveMeshesToAssets, meshSavePath);
-                results.Add(result);
+                    var result = GenerateLODGroup(obj, settings, saveMeshesToAssets, meshSavePath, simplificationCache);
+                    results.Add(result);
 
-                if (result.Success)
-                    successCount++;
-                else
-                    failureCount++;
+                    if (result.Success)
+                        successCount++;
+                    else
+                        failureCount++;
+                }
+            }
+            finally
+            {
+                simplificationCache.Clear();
             }
 
             stopwatch.Stop();
@@ -1148,6 +1403,68 @@ namespace Plugins.AutoLODGenerator.Editor
         #endregion
 
         #region Private Helpers
+
+        private static Mesh GetOrSimplifyMesh(
+            Mesh sourceMesh,
+            float quality,
+            SimplificationOptions? options,
+            string generatedMeshName,
+            Dictionary<SimplificationCacheKey, Mesh> simplificationCache,
+            out SimplificationCacheKey cacheKey)
+        {
+            cacheKey = new SimplificationCacheKey(sourceMesh, quality, options);
+
+            if (simplificationCache != null &&
+                simplificationCache.TryGetValue(cacheKey, out var cachedMesh) &&
+                cachedMesh != null)
+            {
+                return cachedMesh;
+            }
+
+            var simplifiedMesh = SimplifyMesh(sourceMesh, quality, options);
+            if (!string.IsNullOrEmpty(generatedMeshName))
+            {
+                simplifiedMesh.name = generatedMeshName;
+            }
+
+            if (simplificationCache != null)
+            {
+                simplificationCache[cacheKey] = simplifiedMesh;
+            }
+
+            return simplifiedMesh;
+        }
+
+        private static Mesh SaveOrReuseMeshAsset(
+            Mesh mesh,
+            string meshSavePath,
+            string meshName,
+            SimplificationCacheKey cacheKey,
+            Dictionary<SimplificationCacheKey, Mesh> simplificationCache,
+            out string savedPath)
+        {
+            if (AssetDatabase.Contains(mesh))
+            {
+                savedPath = AssetDatabase.GetAssetPath(mesh);
+                return mesh;
+            }
+
+            savedPath = SaveMeshAsset(mesh, meshSavePath, meshName);
+            if (!string.IsNullOrEmpty(savedPath))
+            {
+                var savedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
+                if (savedMesh != null)
+                {
+                    mesh = savedMesh;
+                    if (simplificationCache != null)
+                    {
+                        simplificationCache[cacheKey] = savedMesh;
+                    }
+                }
+            }
+
+            return mesh;
+        }
 
         private sealed class SourceRendererData
         {
