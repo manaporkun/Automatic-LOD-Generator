@@ -6,6 +6,13 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   validate:
     name: Validate Package
@@ -37,13 +44,24 @@ jobs:
 
       - name: Validate assembly definitions
         run: |
-          ASMDEF="Editor/Plugins.AutoLODGenerator.Editor.asmdef"
-          if [ ! -f "$ASMDEF" ]; then
-            echo "::error::Assembly definition not found"
+          COUNT=0
+          while IFS= read -r -d '' asmdef; do
+            COUNT=$((COUNT + 1))
+            jq empty "$asmdef" || { echo "::error::$asmdef is not valid JSON"; exit 1; }
+
+            name=$(jq -r '.name' "$asmdef")
+            if [ "$name" = "null" ] || [ -z "$name" ]; then
+              echo "::error::$asmdef missing required field: name"
+              exit 1
+            fi
+          done < <(find Editor Internal -type f -name "*.asmdef" -print0)
+
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::No assembly definition (.asmdef) files found under Editor/ or Internal/"
             exit 1
           fi
-          jq empty "$ASMDEF" || { echo "::error::asmdef is not valid JSON"; exit 1; }
-          echo "Assembly definitions are valid"
+
+          echo "All $COUNT assembly definition(s) are valid"
 
       - name: Check version consistency
         run: |
@@ -75,13 +93,13 @@ jobs:
         run: |
           MISSING=0
 
-          # Check that every .cs and .asmdef file has a corresponding .meta file
+          # Check that every .cs and .asmdef file under Editor/ and Internal/ has a corresponding .meta file
           while IFS= read -r -d '' file; do
             if [ ! -f "${file}.meta" ]; then
               echo "::error::Missing .meta file for: $file"
               MISSING=$((MISSING + 1))
             fi
-          done < <(find Editor -type f \( -name "*.cs" -o -name "*.asmdef" \) -print0)
+          done < <(find Editor Internal -type f \( -name "*.cs" -o -name "*.asmdef" \) -print0)
 
           if [ "$MISSING" -gt 0 ]; then
             echo "::error::$MISSING .meta file(s) missing. Unity requires .meta files for all assets."
@@ -89,3 +107,97 @@ jobs:
           fi
 
           echo "All source files have corresponding .meta files"
+
+  editmode-tests:
+    name: Unity EditMode Tests
+    runs-on: ubuntu-latest
+    env:
+      UNITY_VERSION: 2021.3.45f1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: package
+
+      - name: Create host Unity project
+        run: |
+          mkdir -p test-project/Assets test-project/Packages test-project/ProjectSettings
+
+          cat <<EOF > test-project/ProjectSettings/ProjectVersion.txt
+          m_EditorVersion: ${UNITY_VERSION}
+          EOF
+
+          cat <<'EOF' > test-project/Packages/manifest.json
+          {
+            "dependencies": {
+              "com.manaporkun.auto-lod-generator": "file:../../package",
+              "com.whinarn.unitymeshsimplifier": "https://github.com/Whinarn/UnityMeshSimplifier.git",
+              "com.unity.test-framework": "1.1.33"
+            },
+            "testables": [
+              "com.manaporkun.auto-lod-generator"
+            ]
+          }
+          EOF
+
+      - name: Cache Unity Library
+        uses: actions/cache@v4
+        with:
+          path: test-project/Library
+          key: Library-${{ runner.os }}-${{ env.UNITY_VERSION }}-${{ hashFiles('test-project/Packages/manifest.json', 'package/package.json', 'package/**/*.asmdef') }}
+          restore-keys: |
+            Library-${{ runner.os }}-${{ env.UNITY_VERSION }}-
+
+      - name: Run EditMode tests
+        uses: game-ci/unity-test-runner@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+        with:
+          unityVersion: ${{ env.UNITY_VERSION }}
+          projectPath: test-project
+          testMode: editmode
+          artifactsPath: test-results
+
+      - name: Verify tests executed
+        run: |
+          python3 - <<'EOF'
+          import glob
+          import sys
+          import xml.etree.ElementTree as ET
+
+          xml_files = sorted(glob.glob("test-results/**/*.xml", recursive=True))
+          if not xml_files:
+              print("::error::No NUnit XML test result files found in test-results/")
+              sys.exit(1)
+
+          total_tests = 0
+          failed_tests = 0
+          for path in xml_files:
+              root = ET.parse(path).getroot()
+              total = int(root.attrib.get("total", "0"))
+              failed = int(root.attrib.get("failed", "0"))
+              print(f"{path}: total={total}, failed={failed}")
+              total_tests += total
+              failed_tests += failed
+
+          if total_tests <= 0:
+              print("::error::Zero EditMode tests executed. Verify testables and HAS_UNITY_MESH_SIMPLIFIER configuration.")
+              sys.exit(1)
+
+          if failed_tests > 0:
+              print(f"::error::{failed_tests} EditMode test(s) failed.")
+              sys.exit(1)
+
+          print(f"Verified {total_tests} EditMode test case(s) executed with 0 failures.")
+          EOF
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: editmode-test-results
+          path: test-results
+
